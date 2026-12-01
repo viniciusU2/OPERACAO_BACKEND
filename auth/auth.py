@@ -42,6 +42,18 @@ def criar_token(data: dict):
     return jwt.encode(to_encode, get_secret_key(), algorithm=ALGORITHM)
 
 
+def usuario_publico(usuario) -> dict:
+    """Dados do usuario seguros para devolver ao cliente (sem senha_hash)."""
+    return {
+        "id": usuario.id,
+        "nome": usuario.nome,
+        "email": usuario.email,
+        "role": usuario.role,
+        "foto": usuario.foto,
+        "id_subestacao_padrao": usuario.id_subestacao_padrao,
+    }
+
+
 @router.post("/login")
 def login(data: schemas.UsuarioLogin, db: Session = Depends(get_db)):
     garantir_colunas_usuarios(db)
@@ -57,7 +69,7 @@ def login(data: schemas.UsuarioLogin, db: Session = Depends(get_db)):
     token = criar_token({"sub": usuario.email, "role": usuario.role, "ver": usuario.auth_version or 0})
 
     return {
-        "usuario": usuario,
+        "usuario": usuario_publico(usuario),
         "access_token": token
     }
 
