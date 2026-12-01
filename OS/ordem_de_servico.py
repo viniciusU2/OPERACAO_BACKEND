@@ -887,6 +887,40 @@ def editar_ordem_servico(
 
     return os_db
 
+def parse_ids_os(ids: str) -> list[int]:
+    """Converte "1, 2,3" em [1, 2, 3], sem repetir."""
+    try:
+        lista = [int(parte) for parte in ids.split(",") if parte.strip()]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="IDs de OS invalidos")
+
+    if not lista:
+        raise HTTPException(status_code=400, detail="Informe ao menos uma OS")
+
+    return list(dict.fromkeys(lista))
+
+
+@router.get("/lote", response_model=List[OrdemServicoResponse])
+def listar_os_por_ids(
+    ids: str = Query(..., description="IDs de OS separados por virgula"),
+    db: Session = Depends(get_db),
+):
+    """Retorna as OS selecionadas (usado pela pagina de edicao em lote)."""
+    garantir_colunas_os(db)
+
+    lista_ids = parse_ids_os(ids)
+
+    return (
+        db.query(OS_models.OrdemServico)
+        .options(
+            selectinload(OS_models.OrdemServico.ativo).selectinload(Ativo.tipo_ativo)
+        )
+        .filter(OS_models.OrdemServico.id_os.in_(lista_ids))
+        .order_by(OS_models.OrdemServico.id_os)
+        .all()
+    )
+
+
 @router.get("/{id_os}", response_model=OrdemServicoResponse)
 def buscar_os_por_id(
     id_os: int,
