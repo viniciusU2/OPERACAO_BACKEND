@@ -15,6 +15,8 @@ from OS.schemas import (
     GerarOsPlanosRequest,
     OrdemServicoCreate,
     OrdemServicoCreateLote,
+    OrdemServicoEdicaoLote,
+    OrdemServicoEdicaoLoteResponse,
     OrdemServicoPaginadaResponse,
     OrdemServicoResponse,
     OrdemServicoUpdate,
@@ -1179,6 +1181,202 @@ def baixar_os_lote_por_tipo_ativo(
             }
             for ordem in ordens_atualizadas
         ],
+    }
+
+
+STATUS_OS_EDICAO_LOTE = {
+    "ABERTA",
+    "PROGRAMADA",
+    "EM_EXECUCAO",
+    "ENCERRADA",
+    "CONCLUIDA",
+    "CANCELADA",
+}
+
+CAMPOS_EDICAO_LOTE = (
+    "status",
+    "data_inicio_programado",
+    "data_fim_programado",
+    "data_inicio_execucao",
+    "data_fim_execucao",
+)
+
+
+def campos_edicao_lote(payload: OrdemServicoEdicaoLote) -> dict:
+    """Somente os campos enviados explicitamente no JSON."""
+    return {
+        campo: getattr(payload, campo)
+        for campo in CAMPOS_EDICAO_LOTE
+        if campo in payload.model_fields_set
+    }
+
+
+def normalizar_status_os(valor: str | None) -> str | None:
+    if valor is None:
+        return None
+    return str(valor).strip().upper()
+
+
+def validar_edicao_lote_os(ordem, alteracoes: dict) -> str | None:
+    if "status" in alteracoes:
+        status = normalizar_status_os(alteracoes["status"])
+        if not status:
+            return "status nao pode ficar vazio"
+        if status not in STATUS_OS_EDICAO_LOTE:
+            return f"status invalido: {alteracoes['status']!r}"
+
+    inicio_programado = alteracoes.get(
+        "data_inicio_programado", ordem.data_inicio_programado
+    )
+    fim_programado = alteracoes.get(
+        "data_fim_programado", ordem.data_fim_programado
+    )
+    inicio_execucao = alteracoes.get(
+        "data_inicio_execucao", ordem.data_inicio_execucao
+    )
+    fim_execucao = alteracoes.get("data_fim_execucao", ordem.data_fim_execucao)
+
+    if inicio_programado and fim_programado and fim_programado < inicio_programado:
+        return "fim programado anterior ao inicio programado"
+    if inicio_execucao and fim_execucao and fim_execucao < inicio_execucao:
+        return "fim da execucao anterior ao inicio da execucao"
+
+    status_final = normalizar_status_os(alteracoes.get("status", ordem.status))
+
+    if status_final == "PROGRAMADA" and not (inicio_programado and fim_programado):
+        return "status PROGRAMADA exige inicio e fim programados"
+
+    if status_final in {"ENCERRADA", "CONCLUIDA"}:
+        if not inicio_execucao:
+            return f"status {status_final} exige data de inicio da execucao"
+        if not fim_execucao:
+            return f"status {status_final} exige data de fim da execucao"
+
+    return None
+
+
+def aplicar_edicao_lote_os(ordem, alteracoes: dict) -> None:
+    for campo, valor in alteracoes.items():
+        if campo == "status":
+            ordem.status = normalizar_status_os(valor)
+        else:
+            setattr(ordem, campo, valor)
+
+
+def _item_edicao_lote(ordem, erro: str | None = None) -> dict:
+    return {
+        "id_os": ordem.id_os,
+        "numero_os": ordem.numero_os,
+        "status": ordem.status,
+        "data_inicio_programado": ordem.data_inicio_programado,
+        "data_fim_programado": ordem.data_fim_programado,
+        "data_inicio_execucao": ordem.data_inicio_execucao,
+        "data_fim_execucao": ordem.data_fim_execucao,
+        "erro": erro,
+    }
+
+
+@router.post("/lote-edicao", response_model=OrdemServicoEdicaoLoteResponse)
+def editar_os_lote(
+    payload: OrdemServicoEdicaoLote,
+    db: Session = Depends(get_db),
+    usuario=Depends(require_roles("admin", "mantenedor")),
+):
+    """Edita status/datas de varias OS de uma vez.
+
+    Aplica somente os campos enviados. OS com dados invalidos sao ignoradas e
+    devolvidas em ``erros``; as demais sao gravadas na mesma transacao.
+    """
+    garantir_colunas_os(db)
+
+    alteracoes = campos_edicao_lote(payload)
+    if not alteracoes:
+        raise HTTPException(
+            status_code=400,
+            detail="Informe ao menos um campo para alterar (status ou datas).",
+        )
+
+    ids = list(dict.fromkeys(int(id_os) for id_os in payload.ids_os))
+    ordens = (
+        db.query(OS_models.OrdemServico)
+        .filter(OS_models.OrdemServico.id_os.in_(ids))
+        .all()
+    )
+    por_id = {ordem.id_os: ordem for ordem in ordens}
+    editor = getattr(usuario, "nome", None) or getattr(usuario, "email", None)
+
+    atualizados = []
+    erros = []
+
+    for id_os in ids:
+        ordem = por_id.get(id_os)
+        if not ordem:
+            erros.append(
+                {
+                    "id_os": id_os,
+                    "numero_os": f"#{id_os}",
+                    "erro": "OS nao encontrada",
+                }
+            )
+            continue
+
+        erro = validar_edicao_lote_os(ordem, alteracoes)
+        if erro:
+            erros.append(_item_edicao_lote(ordem, erro))
+            continue
+
+        aplicar_edicao_lote_os(ordem, alteracoes)
+        if editor:
+            ordem.editado_por = editor
+        atualizados.append(ordem)
+
+    if atualizados:
+        try:
+            for ordem in atualizados:
+                if ordem.numero_ss and normalizar_status_os(ordem.status) in {
+                    "ENCERRADA",
+                    "CONCLUIDA",
+                }:
+                    ss_vinculada = (
+                        db.query(SolicitacaoServico)
+                        .filter(SolicitacaoServico.numero_ss == ordem.numero_ss)
+                        .first()
+                    )
+                    if ss_vinculada:
+                        ss_vinculada.status = "ENCERRADA"
+                        ss_vinculada.numero_os = ordem.numero_os
+            db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail=str(getattr(exc, "orig", exc)),
+            )
+
+        try:
+            for ordem in atualizados:
+                if normalizar_status_os(ordem.status) in {"ENCERRADA", "CONCLUIDA"}:
+                    avancar_execucoes_plano_por_os(
+                        db, ordem, ordem.data_fim_execucao
+                    )
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+
+        for ordem in atualizados:
+            db.refresh(ordem)
+
+    return {
+        "mensagem": (
+            f"{len(atualizados)} OS atualizada(s) em lote"
+            if atualizados
+            else "Nenhuma OS foi atualizada"
+        ),
+        "total_solicitado": len(ids),
+        "total_atualizado": len(atualizados),
+        "total_com_erro": len(erros),
+        "atualizados": [_item_edicao_lote(ordem) for ordem in atualizados],
+        "erros": erros,
     }
 
 

@@ -221,6 +221,42 @@ class BaixaOSLoteResponse(BaseModel):
     ordens: list[BaixaOSLoteItemResponse]
 
 
+class OrdemServicoEdicaoLote(BaseModel):
+    """Edicao em lote de OS selecionadas.
+
+    Somente os campos enviados explicitamente no JSON sao alterados
+    (``model_fields_set``). Enviar ``null`` em uma data limpa o valor.
+    """
+
+    ids_os: list[int] = Field(min_length=1, max_length=500)
+
+    status: Optional[str] = None
+    data_inicio_programado: Optional[datetime] = None
+    data_fim_programado: Optional[datetime] = None
+    data_inicio_execucao: Optional[datetime] = None
+    data_fim_execucao: Optional[datetime] = None
+
+
+class OrdemServicoEdicaoLoteItem(BaseModel):
+    id_os: int
+    numero_os: str
+    status: Optional[str] = None
+    data_inicio_programado: Optional[datetime] = None
+    data_fim_programado: Optional[datetime] = None
+    data_inicio_execucao: Optional[datetime] = None
+    data_fim_execucao: Optional[datetime] = None
+    erro: Optional[str] = None
+
+
+class OrdemServicoEdicaoLoteResponse(BaseModel):
+    mensagem: str
+    total_solicitado: int
+    total_atualizado: int
+    total_com_erro: int
+    atualizados: list[OrdemServicoEdicaoLoteItem]
+    erros: list[OrdemServicoEdicaoLoteItem]
+
+
 class OsPlanoSelecionada(BaseModel):
     id_plano_manutencao: int = Field(gt=0)
     id_ativo: int = Field(gt=0)
