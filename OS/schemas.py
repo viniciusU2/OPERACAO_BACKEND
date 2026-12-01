@@ -231,20 +231,34 @@ class OrdemServicoEdicaoLote(BaseModel):
     ids_os: list[int] = Field(min_length=1, max_length=500)
 
     status: Optional[str] = None
+    data_abertura_ss: Optional[datetime] = None
     data_inicio_programado: Optional[datetime] = None
     data_fim_programado: Optional[datetime] = None
     data_inicio_execucao: Optional[datetime] = None
     data_fim_execucao: Optional[datetime] = None
+    prioridade: Optional[str] = None
+    responsavel: Optional[str] = None
+    substituto: Optional[str] = None
+    centro_custos: Optional[str] = None
+    responsavel_manutencao: Optional[str] = None
+    responsavel_operacao: Optional[str] = None
 
 
 class OrdemServicoEdicaoLoteItem(BaseModel):
     id_os: int
     numero_os: str
     status: Optional[str] = None
+    data_abertura_ss: Optional[datetime] = None
     data_inicio_programado: Optional[datetime] = None
     data_fim_programado: Optional[datetime] = None
     data_inicio_execucao: Optional[datetime] = None
     data_fim_execucao: Optional[datetime] = None
+    prioridade: Optional[str] = None
+    responsavel: Optional[str] = None
+    substituto: Optional[str] = None
+    centro_custos: Optional[str] = None
+    responsavel_manutencao: Optional[str] = None
+    responsavel_operacao: Optional[str] = None
     erro: Optional[str] = None
 
 

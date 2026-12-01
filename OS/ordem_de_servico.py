@@ -1229,11 +1229,27 @@ STATUS_OS_EDICAO_LOTE = {
 
 CAMPOS_EDICAO_LOTE = (
     "status",
+    "data_abertura_ss",
     "data_inicio_programado",
     "data_fim_programado",
     "data_inicio_execucao",
     "data_fim_execucao",
+    "prioridade",
+    "responsavel",
+    "substituto",
+    "centro_custos",
+    "responsavel_manutencao",
+    "responsavel_operacao",
 )
+
+CAMPOS_TEXTO_EDICAO_LOTE = {
+    "prioridade",
+    "responsavel",
+    "substituto",
+    "centro_custos",
+    "responsavel_manutencao",
+    "responsavel_operacao",
+}
 
 
 def campos_edicao_lote(payload: OrdemServicoEdicaoLote) -> dict:
@@ -1293,6 +1309,8 @@ def aplicar_edicao_lote_os(ordem, alteracoes: dict) -> None:
     for campo, valor in alteracoes.items():
         if campo == "status":
             ordem.status = normalizar_status_os(valor)
+        elif campo in CAMPOS_TEXTO_EDICAO_LOTE:
+            setattr(ordem, campo, (str(valor).strip() or None) if valor else None)
         else:
             setattr(ordem, campo, valor)
 
@@ -1302,10 +1320,17 @@ def _item_edicao_lote(ordem, erro: str | None = None) -> dict:
         "id_os": ordem.id_os,
         "numero_os": ordem.numero_os,
         "status": ordem.status,
+        "data_abertura_ss": ordem.data_abertura_ss,
         "data_inicio_programado": ordem.data_inicio_programado,
         "data_fim_programado": ordem.data_fim_programado,
         "data_inicio_execucao": ordem.data_inicio_execucao,
         "data_fim_execucao": ordem.data_fim_execucao,
+        "prioridade": ordem.prioridade,
+        "responsavel": ordem.responsavel,
+        "substituto": ordem.substituto,
+        "centro_custos": ordem.centro_custos,
+        "responsavel_manutencao": ordem.responsavel_manutencao,
+        "responsavel_operacao": ordem.responsavel_operacao,
         "erro": erro,
     }
 
@@ -1327,7 +1352,7 @@ def editar_os_lote(
     if not alteracoes:
         raise HTTPException(
             status_code=400,
-            detail="Informe ao menos um campo para alterar (status ou datas).",
+            detail="Informe ao menos um campo para alterar.",
         )
 
     ids = list(dict.fromkeys(int(id_os) for id_os in payload.ids_os))

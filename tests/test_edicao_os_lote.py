@@ -47,6 +47,13 @@ class CamposEdicaoLoteTests(unittest.TestCase):
 
         self.assertNotIn("ids_os", os_service.campos_edicao_lote(payload))
 
+    def test_envia_responsavel_explicito(self):
+        payload = OrdemServicoEdicaoLote(ids_os=[1], responsavel="Vinicius")
+
+        self.assertEqual(
+            os_service.campos_edicao_lote(payload), {"responsavel": "Vinicius"}
+        )
+
 
 class ValidarEdicaoLoteTests(unittest.TestCase):
     def test_encerrar_com_datas_validas(self):
@@ -153,6 +160,22 @@ class AplicarEdicaoLoteTests(unittest.TestCase):
 
         self.assertEqual(ordem.status, "PROGRAMADA")
         self.assertEqual(ordem.data_inicio_programado, INICIO)
+
+    def test_aplica_responsavel(self):
+        ordem = _os()
+
+        os_service.aplicar_edicao_lote_os(
+            ordem,
+            {
+                "responsavel": "  Vinicius  ",
+                "responsavel_manutencao": "Edinei",
+                "responsavel_operacao": "",
+            },
+        )
+
+        self.assertEqual(ordem.responsavel, "Vinicius")
+        self.assertEqual(ordem.responsavel_manutencao, "Edinei")
+        self.assertIsNone(ordem.responsavel_operacao)
 
 
 if __name__ == "__main__":
