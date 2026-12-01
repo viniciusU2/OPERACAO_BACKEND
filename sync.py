@@ -103,14 +103,15 @@ def sincronizar(body: SyncRequest, db: Session = Depends(get_db)):
 
     # Somente OS passíveis de cache no app (abertas/programadas/em execução).
     # O app descarta as demais; filtrar aqui evita enviar OS encerradas.
+    #
+    # A lista volta sempre completa (sem filtro incremental por id/timestamp):
+    # a tabela de OS não possui marca de "última atualização", então uma OS que
+    # muda de status (ex.: ABERTA -> EM_EXECUCAO) não seria reenviada e o app
+    # ficaria com o status antigo no cache offline. O volume é pequeno (~centenas
+    # de registros), então reenviar todas é mais simples e correto.
     status_cacheaveis = ["ABERTA", "ABERTO", "PROGRAMADA", "PROGRAMADO",
                          "EM_EXECUCAO", "EM ANDAMENTO"]
-    max_id_os = _max_id(max_ids, "ordem_servico")
-    os_filtro = OrdemServico.id_os > max_id_os
-    if ultima is not None:
-        os_filtro = os_filtro | (OrdemServico.criado_em > ultima)
-    os_filtro = os_filtro & func.coalesce(OrdemServico.status, "ABERTA").in_(
-        status_cacheaveis)
+    os_filtro = func.coalesce(OrdemServico.status, "ABERTA").in_(status_cacheaveis)
 
     ordens = (
         db.query(OrdemServico)
