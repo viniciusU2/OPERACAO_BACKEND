@@ -21,7 +21,12 @@ from database import get_db
 from models.Ativo import Ativo
 from models.OS_models import OrdemServico
 from models.SS_models import SolicitacaoServico
-from models.plano_manutencao_models import PlanoManutencao, PlanoItem
+from models.plano_manutencao_models import (
+    Inspecao,
+    PlanoManutencao,
+    PlanoItem,
+    ResultadoItemInspecao,
+)
 from models.instalacao_models import Subestacao
 from models.familias_models import TipoAtivo
 from models.fo import FuncaoOperacao
@@ -35,7 +40,11 @@ from funcao_operacao.schemas import FuncaoOperacaoOut
 from funcao_operacao.service import listar_funcoes_operacao
 from OS.schemas import OrdemServicoResponse
 from SS.schemas import SolicitacaoServicoResponse
-from plano_manutencao.schemas import PlanoManutencaoRead, PlanoItemRead
+from plano_manutencao.schemas import (
+    InspecaoReadFull,
+    PlanoManutencaoRead,
+    PlanoItemRead,
+)
 from problemas_tipicos.schemas import ProblemaResponse
 
 
@@ -61,6 +70,7 @@ class SyncResponse(BaseModel):
     solicitacoes_servico: list[SolicitacaoServicoResponse]
     planos_manutencao: list[PlanoManutencaoRead]
     plano_itens: list[PlanoItemRead]
+    inspecoes: list[InspecaoReadFull]
     max_ids: dict[str, int]
 
 
@@ -149,9 +159,25 @@ def sincronizar(body: SyncRequest, db: Session = Depends(get_db)):
         .all()
     )
 
+    # Inspeções: a lista volta sempre completa para o app poder editar offline
+    # mesmo inspeções já sincronizadas (e refletir edições feitas em qualquer
+    # origem). O app substitui o cache local a cada sincronização.
+    inspecoes = (
+        db.query(Inspecao)
+        .options(
+            joinedload(Inspecao.ativo).joinedload(Ativo.tipo_ativo),
+            joinedload(Inspecao.ativo).joinedload(Ativo.subestacao),
+            joinedload(Inspecao.ordem_servico),
+            joinedload(Inspecao.resultados).joinedload(ResultadoItemInspecao.plano_item),
+        )
+        .order_by(Inspecao.id_inspecao)
+        .all()
+    )
+
     # O max_id de OS considera TODAS as OS (mesmo as encerradas), para não
     # reescanear as encerradas a cada sincronização incremental.
     max_os_global = db.query(func.max(OrdemServico.id_os)).scalar() or 0
+    max_inspecao_global = db.query(func.max(Inspecao.id_inspecao)).scalar() or 0
 
     return {
         "ultima_sincronizacao": datetime.now(timezone.utc).replace(tzinfo=None),
@@ -166,11 +192,13 @@ def sincronizar(body: SyncRequest, db: Session = Depends(get_db)):
         "solicitacoes_servico": solicitacoes,
         "planos_manutencao": planos,
         "plano_itens": itens,
+        "inspecoes": inspecoes,
         "max_ids": {
             "ativo": max(a.id_ativo for a in ativos) if ativos else _max_id(max_ids, "ativo"),
             "ordem_servico": max_os_global,
             "solicitacao_servico": max(s.id for s in solicitacoes) if solicitacoes else _max_id(max_ids, "solicitacao_servico"),
             "plano_manutencao": max(p.id_plano_manutencao for p in planos) if planos else _max_id(max_ids, "plano_manutencao"),
             "plano_item": max(i.id_plano_item for i in itens) if itens else _max_id(max_ids, "plano_item"),
+            "inspecao": max_inspecao_global,
         },
     }
