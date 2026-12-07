@@ -1720,7 +1720,12 @@ def avancar_execucoes_plano_por_os(
     if not coluna_vinculo_existe:
         return
 
-    data_base = data_execucao or ordem.data_fim_execucao or datetime.now()
+    data_base = (
+        data_execucao
+        or ordem.data_fim_execucao
+        or ordem.data_inicio_execucao
+        or datetime.now()
+    )
     execucoes = (
         db.query(PlanoExecucao)
         .filter(PlanoExecucao.id_os == ordem.id_os)
@@ -1954,7 +1959,11 @@ def gerar_os_por_planos_manutencao(
 
                         if os_vinculada and status_vinculada in status_finalizado:
                             if simular:
-                                data_base = os_vinculada.data_fim_execucao or hoje
+                                data_base = (
+                                    os_vinculada.data_fim_execucao
+                                    or os_vinculada.data_inicio_execucao
+                                    or hoje
+                                )
                                 execucao_avaliada = PlanoExecucao(
                                     id_plano_item=execucao.id_plano_item,
                                     id_ativo=execucao.id_ativo,
