@@ -271,6 +271,29 @@ class OrdemServicoEdicaoLoteResponse(BaseModel):
     erros: list[OrdemServicoEdicaoLoteItem]
 
 
+class OrdemServicoCopiarLote(BaseModel):
+    """Copia em lote de OS selecionadas."""
+
+    ids_os: list[int] = Field(min_length=1, max_length=500)
+
+
+class OrdemServicoCopiarLoteItem(BaseModel):
+    id_os: int
+    numero_os: str
+    numero_apr: Optional[str] = None
+    codigo_ativo: Optional[str] = None
+    erro: Optional[str] = None
+
+
+class OrdemServicoCopiarLoteResponse(BaseModel):
+    mensagem: str
+    total_solicitado: int
+    total_criadas: int
+    total_com_erro: int
+    criadas: list[OrdemServicoCopiarLoteItem]
+    erros: list[OrdemServicoCopiarLoteItem]
+
+
 class OsPlanoSelecionada(BaseModel):
     id_plano_manutencao: int = Field(gt=0)
     id_ativo: int = Field(gt=0)

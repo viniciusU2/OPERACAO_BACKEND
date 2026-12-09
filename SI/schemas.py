@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel
+﻿from pydantic import BaseModel, Field
 from typing import Optional, Literal
 from datetime import date, datetime
 
@@ -189,4 +189,25 @@ class SILiberacaoResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class SICopiarLote(BaseModel):
+    """Copia em lote de SI selecionadas."""
+
+    ids_si: list[int] = Field(min_length=1, max_length=500)
+
+
+class SICopiarLoteItem(BaseModel):
+    id_si: int
+    numero_si: str
+    erro: Optional[str] = None
+
+
+class SICopiarLoteResponse(BaseModel):
+    mensagem: str
+    total_solicitado: int
+    total_criadas: int
+    total_com_erro: int
+    criadas: list[SICopiarLoteItem]
+    erros: list[SICopiarLoteItem]
 

@@ -13,6 +13,7 @@ from openpyxl.drawing.image import Image
 from openpyxl.utils import range_boundaries
 from PIL import Image as PilImage, ImageOps, UnidentifiedImageError
 from sqlalchemy import String, case, cast, func, or_, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from database import get_db
@@ -28,6 +29,9 @@ from models.instalacao_models import Subestacao
 from SS.schemas import (
     FotoSSUploadOut,
     SolicitanteSSOut,
+    SolicitacaoServicoCopiarLote,
+    SolicitacaoServicoCopiarLoteItem,
+    SolicitacaoServicoCopiarLoteResponse,
     SolicitacaoServicoCreate,
     SolicitacaoServicoPaginadaResponse,
     SolicitacaoServicoResponse,
@@ -402,6 +406,109 @@ def criar_ss(ss: SolicitacaoServicoCreate, db: Session = Depends(get_db)):
     db.refresh(nova_ss)
 
     return nova_ss
+
+
+@router.post("/copiar-lote", response_model=SolicitacaoServicoCopiarLoteResponse)
+def copiar_ss_lote(
+    payload: SolicitacaoServicoCopiarLote,
+    db: Session = Depends(get_db),
+    usuario=Depends(require_roles("admin", "mantenedor")),
+):
+    """Cria uma copia (nova SS) para cada SS selecionada.
+
+    Preserva solicitante/localizacao/ativo/descricao e reinicia numero, status
+    (ABERTA), datas e vinculo com OS.
+    """
+    garantir_colunas_ss(db)
+
+    ids = list(dict.fromkeys(int(i) for i in payload.ids_ss))
+    origens = (
+        db.query(SolicitacaoServico)
+        .filter(SolicitacaoServico.id.in_(ids))
+        .all()
+    )
+    por_id = {s.id: s for s in origens}
+
+    editor = getattr(usuario, "nome", None) or getattr(usuario, "email", None)
+
+    criadas: list[dict] = []
+    erros: list[dict] = []
+
+    try:
+        for id_ss in ids:
+            origem = por_id.get(id_ss)
+            if not origem:
+                erros.append(
+                    {"id_ss": id_ss, "numero_ss": f"#{id_ss}", "erro": "SS nao encontrada"}
+                )
+                continue
+
+            id_subestacao = origem.id_subestacao
+            if not id_subestacao:
+                erros.append(
+                    {
+                        "id_ss": id_ss,
+                        "numero_ss": origem.numero_ss,
+                        "erro": "Instalacao da SS nao encontrada",
+                    }
+                )
+                continue
+
+            sigla = sigla_por_subestacao(db, id_subestacao)
+            numero_ss = gerar_numero_ss(db, sigla)
+
+            copia = SolicitacaoServico(
+                numero_ss=numero_ss,
+                numero_os=None,
+                data_hora_solicitacao=datetime.now(),
+                data_hora_abertura=None,
+                data_hora_limite=None,
+                solicitante=origem.solicitante,
+                matricula=origem.matricula,
+                funcao=origem.funcao,
+                telefone=origem.telefone,
+                email=origem.email,
+                orgao=origem.orgao,
+                instalacao=origem.instalacao,
+                localizacao=origem.localizacao,
+                complemento=origem.complemento,
+                id_ativo=origem.id_ativo,
+                id_grupo_ativo=origem.id_grupo_ativo,
+                id_funcao_operacao=origem.id_funcao_operacao,
+                escopo_ativo=origem.escopo_ativo,
+                esquema_servico=origem.esquema_servico,
+                centro_custo=origem.centro_custo,
+                causa=origem.causa,
+                causa_secundaria=origem.causa_secundaria,
+                equipe=origem.equipe,
+                descricao_problema=origem.descricao_problema,
+                prioridade=origem.prioridade,
+                status="ABERTA",
+                emissor=editor,
+                editado_por=None,
+            )
+            db.add(copia)
+            db.flush()
+            criadas.append({"id_ss": copia.id, "numero_ss": copia.numero_ss})
+
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=str(getattr(exc, "orig", exc)),
+        )
+
+    return {
+        "mensagem": (
+            f"{len(criadas)} SS copiada(s)" if criadas else "Nenhuma SS foi copiada"
+        ),
+        "total_solicitado": len(ids),
+        "total_criadas": len(criadas),
+        "total_com_erro": len(erros),
+        "criadas": criadas,
+        "erros": erros,
+    }
 
 
 @router.post("/importar-massa")

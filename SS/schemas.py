@@ -136,3 +136,24 @@ class SolicitanteSSOut(BaseModel):
     funcao: str = ""
     telefone: str = ""
     email: str = ""
+
+
+class SolicitacaoServicoCopiarLote(BaseModel):
+    """Copia em lote de SS selecionadas."""
+
+    ids_ss: list[int] = Field(min_length=1, max_length=500)
+
+
+class SolicitacaoServicoCopiarLoteItem(BaseModel):
+    id_ss: int
+    numero_ss: str
+    erro: Optional[str] = None
+
+
+class SolicitacaoServicoCopiarLoteResponse(BaseModel):
+    mensagem: str
+    total_solicitado: int
+    total_criadas: int
+    total_com_erro: int
+    criadas: list[SolicitacaoServicoCopiarLoteItem]
+    erros: list[SolicitacaoServicoCopiarLoteItem]

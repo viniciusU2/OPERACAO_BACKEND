@@ -13,6 +13,9 @@ from OS.schemas import (
     BaixaOSLoteResponse,
     BaixaOSLoteTipoAtivo,
     GerarOsPlanosRequest,
+    OrdemServicoCopiarLote,
+    OrdemServicoCopiarLoteItem,
+    OrdemServicoCopiarLoteResponse,
     OrdemServicoCreate,
     OrdemServicoCreateLote,
     OrdemServicoEdicaoLote,
@@ -1435,6 +1438,137 @@ def editar_os_lote(
         "total_atualizado": len(atualizados),
         "total_com_erro": len(erros),
         "atualizados": [_item_edicao_lote(ordem) for ordem in atualizados],
+        "erros": erros,
+    }
+
+
+@router.post("/copiar-lote", response_model=OrdemServicoCopiarLoteResponse)
+def copiar_os_lote(
+    payload: OrdemServicoCopiarLote,
+    db: Session = Depends(get_db),
+    usuario=Depends(require_roles("admin", "mantenedor")),
+):
+    """Cria uma copia (nova OS) para cada OS selecionada.
+
+    Preserva identificacao/localizacao/descricao/causas/controle e reinicia
+    status (ABERTA), datas, numeros de SS/SI e vinculos de plano. Gera novo
+    numero de OS/APR e cria a frente de servico correspondente.
+    """
+    garantir_colunas_os(db)
+
+    ids = list(dict.fromkeys(int(id_os) for id_os in payload.ids_os))
+    ordens = db.query(OrdemServico).filter(OrdemServico.id_os.in_(ids)).all()
+    por_id = {ordem.id_os: ordem for ordem in ordens}
+
+    editor = getattr(usuario, "nome", None) or getattr(usuario, "email", None)
+
+    criadas: list[dict] = []
+    erros: list[dict] = []
+
+    try:
+        for id_os in ids:
+            origem = por_id.get(id_os)
+            if not origem:
+                erros.append(
+                    {"id_os": id_os, "numero_os": f"#{id_os}", "erro": "OS nao encontrada"}
+                )
+                continue
+
+            sub = (
+                db.query(Subestacao)
+                .filter(Subestacao.id_subestacao == origem.id_subestacao)
+                .first()
+            )
+            if not sub:
+                erros.append(
+                    {
+                        "id_os": id_os,
+                        "numero_os": origem.numero_os,
+                        "erro": "Subestacao da OS nao encontrada",
+                    }
+                )
+                continue
+
+            sigla = obter_sigla_subestacao(sub)
+            numero_os, numero_apr = gerar_numero_os(db, sigla)
+
+            copia = OrdemServico(
+                numero_os=numero_os,
+                numero_apr=numero_apr,
+                numero_si=None,
+                numero_ss=None,
+                id_subestacao=origem.id_subestacao,
+                id_ativo=origem.id_ativo,
+                id_grupo_ativo=origem.id_grupo_ativo,
+                id_funcao_operacao=origem.id_funcao_operacao,
+                escopo_ativo=origem.escopo_ativo,
+                id_plano_manutencao=None,
+                id_plano_item=None,
+                id_plano_execucao=None,
+                id_frente_servico=None,
+                origem="COPIA",
+                especie=origem.especie,
+                instalacao=origem.instalacao,
+                localizacao=origem.localizacao,
+                complemento=origem.complemento,
+                origens=origem.origens,
+                defeito=origem.defeito,
+                esquema_servicos=origem.esquema_servicos,
+                descricao_servicos=origem.descricao_servicos,
+                observacoes=origem.observacoes,
+                causa_primaria=origem.causa_primaria,
+                causa_secundaria=origem.causa_secundaria,
+                prioridade=origem.prioridade or "NIVEL_3",
+                responsavel=origem.responsavel,
+                responsavel_manutencao=origem.responsavel_manutencao,
+                responsavel_operacao=origem.responsavel_operacao,
+                substituto=origem.substituto,
+                centro_custos=origem.centro_custos,
+                status="ABERTA",
+                emissor=editor,
+                editado_por=None,
+                data_abertura_ss=None,
+                data_inicio_programado=None,
+                data_fim_programado=None,
+                data_inicio_execucao=None,
+                data_fim_execucao=None,
+            )
+
+            db.add(copia)
+            db.flush()
+            criar_frente_para_ordens(
+                db,
+                [copia],
+                origem="COPIA",
+                numero_apr=numero_apr,
+                usuario=editor,
+            )
+
+            criadas.append(
+                {
+                    "id_os": copia.id_os,
+                    "numero_os": copia.numero_os,
+                    "numero_apr": copia.numero_apr,
+                    "codigo_ativo": origem.codigo_ativo,
+                }
+            )
+
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=str(getattr(exc, "orig", exc)),
+        )
+
+    return {
+        "mensagem": (
+            f"{len(criadas)} OS copiada(s)" if criadas else "Nenhuma OS foi copiada"
+        ),
+        "total_solicitado": len(ids),
+        "total_criadas": len(criadas),
+        "total_com_erro": len(erros),
+        "criadas": criadas,
         "erros": erros,
     }
 

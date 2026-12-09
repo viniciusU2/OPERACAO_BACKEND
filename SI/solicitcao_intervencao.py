@@ -1,5 +1,6 @@
 ﻿from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import String, cast, or_, text, func
+from sqlalchemy.exc import SQLAlchemyError
 from fastapi import Query
 from sqlalchemy.orm import Session, selectinload
 from auth.dependencies import get_current_user, require_roles
@@ -14,6 +15,9 @@ from SI import workflow
 from SI.notificacoes import notificar_si
 from SI.schemas import (
     SIAcaoRequest,
+    SICopiarLote,
+    SICopiarLoteItem,
+    SICopiarLoteResponse,
     SICreate,
     SIHistoricoResponse,
     SILiberacaoCancelarUpdate,
@@ -839,6 +843,131 @@ def criar_si(
     db.commit()
     db.refresh(nova_si)
     return resposta_si(nova_si, usuario)
+
+
+@router.post("/copiar-lote", response_model=SICopiarLoteResponse)
+def copiar_si_lote(
+    payload: SICopiarLote,
+    db: Session = Depends(get_db),
+    usuario=Depends(require_roles("admin", "mantenedor")),
+):
+    """Cria uma copia (nova SI) para cada SI selecionada.
+
+    Preserva identificacao/localizacao/descricao/controle e reinicia numero,
+    status (RASCUNHO), datas e vinculos de fluxo (liberacoes/historico nao sao
+    copiados).
+    """
+    garantir_colunas_si(db)
+    garantir_estrutura_fluxo_si(db)
+
+    ids = list(dict.fromkeys(int(i) for i in payload.ids_si))
+    origens = (
+        db.query(solicitacao_intervencao)
+        .filter(solicitacao_intervencao.id_si.in_(ids))
+        .all()
+    )
+    por_id = {s.id_si: s for s in origens}
+
+    editor = getattr(usuario, "nome", None) or getattr(usuario, "email", None)
+
+    criadas: list[dict] = []
+    erros: list[dict] = []
+
+    try:
+        for id_si in ids:
+            origem = por_id.get(id_si)
+            if not origem:
+                erros.append(
+                    {"id_si": id_si, "numero_si": f"#{id_si}", "erro": "SI nao encontrada"}
+                )
+                continue
+
+            sigla = sigla_por_subestacao(db, origem.id_subestacao)
+            numero_si = gerar_numero_si(db, sigla)
+
+            copia = solicitacao_intervencao(
+                numero_si=numero_si,
+                numero_sgi=None,
+                id_subestacao=origem.id_subestacao,
+                id_ativo=origem.id_ativo,
+                id_grupo_ativo=origem.id_grupo_ativo,
+                id_funcao_operacao=origem.id_funcao_operacao,
+                escopo_ativo=origem.escopo_ativo,
+                especie=origem.especie,
+                numero_os=None,
+                numero_apr=None,
+                prioridade=origem.prioridade or "NIVEL_3",
+                natureza=origem.natureza,
+                caracteristica_intervencao=origem.caracteristica_intervencao,
+                tipo=origem.tipo,
+                documentos_referencia=origem.documentos_referencia,
+                justificativa=origem.justificativa,
+                responsavel=origem.responsavel,
+                substituto=origem.substituto,
+                aproveitamento=origem.aproveitamento,
+                inclusao_servico=origem.inclusao_servico,
+                acarreta_risco_perdas_multiplas=origem.acarreta_risco_perdas_multiplas,
+                orgaos=origem.orgaos,
+                tipo_progrmacao=origem.tipo_progrmacao,
+                tipo_progrmacao_diario=origem.tipo_progrmacao_diario,
+                descricao_servicos=origem.descricao_servicos,
+                observacoes=origem.observacoes,
+                cabo_aterramento=origem.cabo_aterramento,
+                risco_desligamento=origem.risco_desligamento,
+                condicoes_climaticas=origem.condicoes_climaticas,
+                execucao_periodo_noturno=origem.execucao_periodo_noturno,
+                postergacao_traz_risco=origem.postergacao_traz_risco,
+                quais_risco_desligamento=origem.quais_risco_desligamento,
+                quais_condicoes_climaticas=origem.quais_condicoes_climaticas,
+                quais_execucao_periodo_noturno=origem.quais_execucao_periodo_noturno,
+                responsavel_ons_manutencao=origem.responsavel_ons_manutencao,
+                responsavel_cot_manutencao=origem.responsavel_cot_manutencao,
+                responsavel_se_manutencao=origem.responsavel_se_manutencao,
+                tipo_programacao=origem.tipo_programacao,
+                dias_excecao=origem.dias_excecao,
+                tempo_retorno=origem.tempo_retorno,
+                disponivel=origem.disponivel,
+                responsavel_ons_operacao=origem.responsavel_ons_operacao,
+                responsavel_cot_operacao=origem.responsavel_cot_operacao,
+                responsavel_se_operacao=origem.responsavel_se_operacao,
+                status_manutencao="ABERTA",
+                status_operacao="ABERTA",
+                status=workflow.RASCUNHO,
+                emissor=editor,
+                editado_por=None,
+            )
+
+            db.add(copia)
+            db.flush()
+            registrar_historico(
+                db,
+                copia,
+                acao="criar",
+                status_anterior=None,
+                status_novo=workflow.RASCUNHO,
+                usuario=usuario,
+                observacao="SI copiada de outra solicitacao.",
+            )
+            criadas.append({"id_si": copia.id_si, "numero_si": copia.numero_si})
+
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=str(getattr(exc, "orig", exc)),
+        )
+
+    return {
+        "mensagem": (
+            f"{len(criadas)} SI copiada(s)" if criadas else "Nenhuma SI foi copiada"
+        ),
+        "total_solicitado": len(ids),
+        "total_criadas": len(criadas),
+        "total_com_erro": len(erros),
+        "criadas": criadas,
+        "erros": erros,
+    }
 
 
 @router.get("", response_model=list[SIResponse])
