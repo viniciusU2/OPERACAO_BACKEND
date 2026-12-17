@@ -81,6 +81,7 @@ class RdoBase(BaseModel):
     revisao: str = "00"
     sistema: str = "RIALMA V"
     emissor: str
+    turno: Optional[str] = None
     arquivo_pdf: Optional[str] = None
     status: str = "RASCUNHO"
 
@@ -97,8 +98,13 @@ class RdoUpdate(BaseModel):
     revisao: Optional[str] = None
     sistema: Optional[str] = None
     emissor: Optional[str] = None
+    turno: Optional[str] = None
     arquivo_pdf: Optional[str] = None
     status: Optional[str] = None
+
+
+class RdoDuplicar(BaseModel):
+    data_rdo: date
 
 
 class RdoResponse(RdoBase):
@@ -106,6 +112,9 @@ class RdoResponse(RdoBase):
     criado_por: Optional[int] = None
     editado_por: Optional[int] = None
     validado_por: Optional[int] = None
+    criado_por_nome: Optional[str] = None
+    editado_por_nome: Optional[str] = None
+    validado_por_nome: Optional[str] = None
     criado_em: Optional[datetime] = None
     atualizado_em: Optional[datetime] = None
     validado_em: Optional[datetime] = None
@@ -121,6 +130,9 @@ class RdoResumoResponse(RdoBase):
     criado_por: Optional[int] = None
     editado_por: Optional[int] = None
     validado_por: Optional[int] = None
+    criado_por_nome: Optional[str] = None
+    editado_por_nome: Optional[str] = None
+    validado_por_nome: Optional[str] = None
     criado_em: Optional[datetime] = None
     atualizado_em: Optional[datetime] = None
     validado_em: Optional[datetime] = None
@@ -133,6 +145,7 @@ class RdoHistoricoResponse(BaseModel):
     id_historico: int
     id_rdo: int
     id_usuario: Optional[int] = None
+    usuario_nome: Optional[str] = None
     acao: str
     campo_alterado: Optional[str] = None
     valor_anterior: Optional[str] = None

@@ -20,6 +20,7 @@ class Rdo(Base):
     revisao = Column(String(10), default="00")
     sistema = Column(String(100), default="RIALMA V", nullable=False)
     emissor = Column(String(150), nullable=False)
+    turno = Column(String(150), nullable=True)
     arquivo_pdf = Column(String(255), nullable=True)
     status = Column(String(30), default="RASCUNHO", nullable=False)
 

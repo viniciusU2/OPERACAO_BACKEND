@@ -3,6 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -20,6 +21,7 @@ from RDO.schemas import (
     RdoConfiguracaoResponse,
     RdoConfiguracaoUpdate,
     RdoCreate,
+    RdoDuplicar,
     RdoEventoCreate,
     RdoEventoResponse,
     RdoEventoUpdate,
@@ -31,6 +33,25 @@ from RDO.schemas import (
 from RDO.pdf_export import gerar_pdf_rdo
 
 router = APIRouter(prefix="/rdo", tags=["RDO"])
+
+
+def garantir_colunas_rdo(db: Session):
+    existe = db.execute(
+        text("SHOW COLUMNS FROM rdo LIKE :coluna"), {"coluna": "turno"}
+    ).first()
+    if not existe:
+        db.execute(
+            text("ALTER TABLE rdo ADD COLUMN turno VARCHAR(150) NULL")
+        )
+        db.commit()
+
+
+def nomes_usuarios(db: Session, ids: list[int]) -> dict[int, str]:
+    """Mapeia ids de usuario para nomes, numa unica consulta."""
+    if not ids:
+        return {}
+    usuarios = db.query(Usuario).filter(Usuario.id.in_(ids)).all()
+    return {usuario.id: usuario.nome for usuario in usuarios}
 
 
 def registrar_historico(
@@ -104,7 +125,8 @@ def serializar_evento(evento: RdoEvento):
     }
 
 
-def serializar_rdo(rdo: Rdo):
+def serializar_rdo(rdo: Rdo, nomes: Optional[dict[int, str]] = None):
+    nomes = nomes or {}
     return {
         "id_rdo": rdo.id_rdo,
         "data_rdo": rdo.data_rdo,
@@ -113,11 +135,15 @@ def serializar_rdo(rdo: Rdo):
         "revisao": rdo.revisao,
         "sistema": rdo.sistema,
         "emissor": rdo.emissor,
+        "turno": rdo.turno,
         "arquivo_pdf": rdo.arquivo_pdf,
         "status": rdo.status,
         "criado_por": rdo.criado_por,
         "editado_por": rdo.editado_por,
         "validado_por": rdo.validado_por,
+        "criado_por_nome": nomes.get(rdo.criado_por) if rdo.criado_por else None,
+        "editado_por_nome": nomes.get(rdo.editado_por) if rdo.editado_por else None,
+        "validado_por_nome": nomes.get(rdo.validado_por) if rdo.validado_por else None,
         "criado_em": rdo.criado_em,
         "atualizado_em": rdo.atualizado_em,
         "validado_em": rdo.validado_em,
@@ -138,6 +164,12 @@ def serializar_rdo(rdo: Rdo):
     }
 
 
+def serializar_rdo_com_nomes(db: Session, rdo: Rdo) -> dict:
+    ids = [rdo.criado_por, rdo.editado_por, rdo.validado_por]
+    nomes = nomes_usuarios(db, [id_ for id_ in ids if id_])
+    return serializar_rdo(rdo, nomes)
+
+
 @router.get("/", response_model=list[RdoResumoResponse])
 def listar_rdos(
     data: Optional[str] = None,
@@ -147,6 +179,7 @@ def listar_rdos(
     db: Session = Depends(get_db),
     _usuario=Depends(require_roles("admin", "mantenedor", "operador")),
 ):
+    garantir_colunas_rdo(db)
     query = db.query(Rdo)
 
     if data:
@@ -170,7 +203,19 @@ def listar_rdos(
             | (Rdo.codigo_procedimento.like(termo))
         )
 
-    return query.order_by(Rdo.data_rdo.desc(), Rdo.id_rdo.desc()).all()
+    rdos = query.order_by(Rdo.data_rdo.desc(), Rdo.id_rdo.desc()).all()
+    ids = [
+        id_ for rdo in rdos
+        for id_ in (rdo.criado_por, rdo.editado_por, rdo.validado_por)
+        if id_
+    ]
+    nomes = nomes_usuarios(db, ids)
+    for rdo in rdos:
+        rdo.criado_por_nome = nomes.get(rdo.criado_por) if rdo.criado_por else None
+        rdo.editado_por_nome = nomes.get(rdo.editado_por) if rdo.editado_por else None
+        rdo.validado_por_nome = nomes.get(rdo.validado_por) if rdo.validado_por else None
+
+    return rdos
 
 
 @router.get("/{id_rdo}", response_model=RdoResponse)
@@ -179,7 +224,11 @@ def buscar_rdo(
     db: Session = Depends(get_db),
     _usuario=Depends(require_roles("admin", "mantenedor", "operador")),
 ):
-    return serializar_rdo(buscar_rdo_ou_404(db, id_rdo))
+    garantir_colunas_rdo(db)
+    rdo = buscar_rdo_ou_404(db, id_rdo)
+    ids = [rdo.criado_por, rdo.editado_por, rdo.validado_por]
+    nomes = nomes_usuarios(db, [id_ for id_ in ids if id_])
+    return serializar_rdo(rdo, nomes)
 
 
 @router.get("/{id_rdo}/pdf")
@@ -203,6 +252,7 @@ def criar_rdo(
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(require_roles("admin", "mantenedor", "operador")),
 ):
+    garantir_colunas_rdo(db)
     payload = dados.model_dump(exclude={"configuracoes", "eventos"})
     novo = Rdo(**payload, criado_por=usuario.id, editado_por=usuario.id)
 
@@ -227,7 +277,7 @@ def criar_rdo(
     registrar_historico(db, novo.id_rdo, usuario, "CRIACAO", observacao="RDO criado")
     db.commit()
     db.refresh(novo)
-    return serializar_rdo(buscar_rdo_ou_404(db, novo.id_rdo))
+    return serializar_rdo_com_nomes(db, buscar_rdo_ou_404(db, novo.id_rdo))
 
 
 @router.put("/{id_rdo}", response_model=RdoResponse)
@@ -237,6 +287,7 @@ def atualizar_rdo(
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(require_roles("admin", "mantenedor", "operador")),
 ):
+    garantir_colunas_rdo(db)
     rdo = buscar_rdo_ou_404(db, id_rdo)
     payload = dados.model_dump(exclude_unset=True)
 
@@ -266,7 +317,7 @@ def atualizar_rdo(
             detail="Ja existe RDO para esta data e sistema",
         )
 
-    return serializar_rdo(buscar_rdo_ou_404(db, id_rdo))
+    return serializar_rdo_com_nomes(db, buscar_rdo_ou_404(db, id_rdo))
 
 
 @router.delete("/{id_rdo}")
@@ -287,6 +338,7 @@ def validar_rdo(
     db: Session = Depends(get_db),
     usuario: Usuario = Depends(require_roles("admin", "mantenedor", "operador")),
 ):
+    garantir_colunas_rdo(db)
     rdo = buscar_rdo_ou_404(db, id_rdo)
     rdo.status = "VALIDADO"
     rdo.validado_por = usuario.id
@@ -295,7 +347,81 @@ def validar_rdo(
     rdo.atualizado_em = datetime.utcnow()
     registrar_historico(db, id_rdo, usuario, "VALIDACAO", observacao="RDO validado")
     db.commit()
-    return serializar_rdo(buscar_rdo_ou_404(db, id_rdo))
+    return serializar_rdo_com_nomes(db, buscar_rdo_ou_404(db, id_rdo))
+
+
+@router.post("/{id_rdo}/duplicar", response_model=RdoResponse)
+def duplicar_rdo(
+    id_rdo: int,
+    dados: RdoDuplicar,
+    db: Session = Depends(get_db),
+    usuario: Usuario = Depends(require_roles("admin", "mantenedor", "operador")),
+):
+    """Cria um novo RDO copiando configuracao e registros de um RDO anterior."""
+    garantir_colunas_rdo(db)
+    origem = buscar_rdo_ou_404(db, id_rdo)
+
+    novo = Rdo(
+        data_rdo=dados.data_rdo,
+        titulo=origem.titulo,
+        codigo_procedimento=origem.codigo_procedimento,
+        revisao=origem.revisao,
+        sistema=origem.sistema,
+        emissor=origem.emissor,
+        turno=origem.turno,
+        status="RASCUNHO",
+        criado_por=usuario.id,
+        editado_por=usuario.id,
+    )
+
+    for configuracao in origem.configuracoes:
+        novo.configuracoes.append(
+            RdoConfiguracaoSistema(
+                periodo_inicio=configuracao.periodo_inicio,
+                periodo_fim=configuracao.periodo_fim,
+                subestacao=configuracao.subestacao,
+                equipamento=configuracao.equipamento,
+                estado=configuracao.estado,
+                ordem=configuracao.ordem or 0,
+            )
+        )
+
+    for evento in origem.eventos:
+        novo.eventos.append(
+            RdoEvento(
+                categoria=evento.categoria,
+                sistema=evento.sistema,
+                subestacao=evento.subestacao,
+                hora_inicio=evento.hora_inicio,
+                hora_fim=evento.hora_fim,
+                titulo=evento.titulo,
+                descricao=evento.descricao,
+                status_evento=evento.status_evento,
+                ordem=evento.ordem or 0,
+                criado_por=usuario.id,
+                editado_por=usuario.id,
+            )
+        )
+
+    db.add(novo)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Ja existe RDO para esta data e sistema",
+        )
+
+    registrar_historico(
+        db,
+        novo.id_rdo,
+        usuario,
+        "DUPLICACAO",
+        observacao=f"Duplicado do RDO #{id_rdo}",
+    )
+    db.commit()
+    return serializar_rdo_com_nomes(db, buscar_rdo_ou_404(db, novo.id_rdo))
 
 
 @router.post("/{id_rdo}/configuracoes", response_model=RdoConfiguracaoResponse)
@@ -483,10 +609,15 @@ def listar_historico(
     _usuario=Depends(require_roles("admin", "mantenedor", "operador")),
 ):
     buscar_rdo_ou_404(db, id_rdo)
-    return (
+    historico = (
         db.query(RdoHistoricoEdicao)
         .filter(RdoHistoricoEdicao.id_rdo == id_rdo)
         .order_by(RdoHistoricoEdicao.criado_em.desc())
         .all()
     )
+    ids = [item.id_usuario for item in historico if item.id_usuario]
+    nomes = nomes_usuarios(db, ids)
+    for item in historico:
+        item.usuario_nome = nomes.get(item.id_usuario) if item.id_usuario else None
+    return historico
 
