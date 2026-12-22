@@ -256,7 +256,7 @@ class RdoPdfRenderer:
         y += 56
 
         widths = [340, 420, table_w - 760]
-        headers = ["Turno", "Operador", "Selecionado"]
+        headers = ["Turno", "Operador", "Data"]
         x = table_x
         for width, header in zip(widths, headers):
             d.rectangle([x, y, x + width, y + 36], outline=BLACK, width=1)
@@ -264,10 +264,11 @@ class RdoPdfRenderer:
             x += width
         y += 36
 
+        data_rdo = _data_br(self.rdo.data_rdo)
         for turno, operador, selecionado in linhas:
             if selecionado:
                 d.rectangle([table_x, y, table_x + table_w, y + 38], fill=(222, 235, 247))
-            valores = [turno, operador, "X" if selecionado else ""]
+            valores = [turno, operador, data_rdo if selecionado else ""]
             x = table_x
             for width, valor in zip(widths, valores):
                 d.rectangle([x, y, x + width, y + 38], outline=BLACK, width=1)
