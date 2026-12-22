@@ -82,6 +82,7 @@ class RdoBase(BaseModel):
     sistema: str = "RIALMA V"
     emissor: str
     turno: Optional[str] = None
+    operador: Optional[str] = None
     arquivo_pdf: Optional[str] = None
     status: str = "RASCUNHO"
 
@@ -99,6 +100,7 @@ class RdoUpdate(BaseModel):
     sistema: Optional[str] = None
     emissor: Optional[str] = None
     turno: Optional[str] = None
+    operador: Optional[str] = None
     arquivo_pdf: Optional[str] = None
     status: Optional[str] = None
 

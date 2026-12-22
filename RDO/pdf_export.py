@@ -201,6 +201,15 @@ class RdoPdfRenderer:
 
         d.line([x, 232, x + header_w, 232], fill=BLACK, width=5)
 
+        info_y = y + 110
+        turno = (getattr(self.rdo, "turno", None) or "").strip()
+        operador = (getattr(self.rdo, "operador", None) or "").strip()
+        if turno:
+            d.text((x + 8, info_y), f"Turno: {turno}", font=FONT_18, fill=BLACK)
+            info_y += 24
+        if operador:
+            d.text((x + 8, info_y), f"Operador: {operador}", font=FONT_18, fill=BLACK)
+
     def draw_logo_fallback(self, x, y):
         self.draw.rectangle([x, y, x + 270, y + 95], fill=BLUE)
         self.draw.text((x + 28, y + 28), "Rialma S.A", font=FONT_28_B, fill=WHITE)

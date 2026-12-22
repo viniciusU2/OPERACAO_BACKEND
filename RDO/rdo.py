@@ -36,14 +36,17 @@ router = APIRouter(prefix="/rdo", tags=["RDO"])
 
 
 def garantir_colunas_rdo(db: Session):
-    existe = db.execute(
-        text("SHOW COLUMNS FROM rdo LIKE :coluna"), {"coluna": "turno"}
-    ).first()
-    if not existe:
-        db.execute(
-            text("ALTER TABLE rdo ADD COLUMN turno VARCHAR(150) NULL")
-        )
-        db.commit()
+    """Garante colunas adicionadas depois da criacao original da tabela."""
+    for coluna, definicao in (
+        ("turno", "VARCHAR(150) NULL"),
+        ("operador", "VARCHAR(150) NULL"),
+    ):
+        existe = db.execute(
+            text("SHOW COLUMNS FROM rdo LIKE :coluna"), {"coluna": coluna}
+        ).first()
+        if not existe:
+            db.execute(text(f"ALTER TABLE rdo ADD COLUMN {coluna} {definicao}"))
+            db.commit()
 
 
 def nomes_usuarios(db: Session, ids: list[int]) -> dict[int, str]:
@@ -78,6 +81,7 @@ def registrar_historico(
 
 
 def buscar_rdo_ou_404(db: Session, id_rdo: int) -> Rdo:
+    garantir_colunas_rdo(db)
     rdo = (
         db.query(Rdo)
         .options(
@@ -136,6 +140,7 @@ def serializar_rdo(rdo: Rdo, nomes: Optional[dict[int, str]] = None):
         "sistema": rdo.sistema,
         "emissor": rdo.emissor,
         "turno": rdo.turno,
+        "operador": rdo.operador,
         "arquivo_pdf": rdo.arquivo_pdf,
         "status": rdo.status,
         "criado_por": rdo.criado_por,
@@ -369,6 +374,7 @@ def duplicar_rdo(
         sistema=origem.sistema,
         emissor=origem.emissor,
         turno=origem.turno,
+        operador=origem.operador,
         status="RASCUNHO",
         criado_por=usuario.id,
         editado_por=usuario.id,
