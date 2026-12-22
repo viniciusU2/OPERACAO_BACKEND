@@ -266,14 +266,11 @@ class RdoPdfRenderer:
 
         data_rdo = _data_br(self.rdo.data_rdo)
         for turno, operador, selecionado in linhas:
-            if selecionado:
-                d.rectangle([table_x, y, table_x + table_w, y + 38], fill=(222, 235, 247))
             valores = [turno, operador, data_rdo if selecionado else ""]
             x = table_x
             for width, valor in zip(widths, valores):
                 d.rectangle([x, y, x + width, y + 38], outline=BLACK, width=1)
-                fonte = FONT_18_B if selecionado else FONT_18
-                self.draw_centered((x + 4, y, x + width - 4, y + 38), valor, fonte)
+                self.draw_centered((x + 4, y, x + width - 4, y + 38), valor, FONT_18)
                 x += width
             y += 38
 
