@@ -105,6 +105,14 @@ def _nome_arquivo_seguro(texto: str):
     return texto.strip("_") or "rdo"
 
 
+TURNOS_PADRAO = [
+    ("00h00min às 07h00min", "Romes Eduardo"),
+    ("07h00min às 15h00min", "Gilberto Mendes"),
+    ("15h00min às 23h00min", "Francisco José"),
+    ("23h00min às 23h59min", "Sueli Sampaio"),
+]
+
+
 class RdoPdfRenderer:
     def __init__(self, rdo, total_pages: int = 1):
         self.rdo = rdo
@@ -118,6 +126,7 @@ class RdoPdfRenderer:
 
     def render(self):
         self.new_page()
+        self.draw_turnos()
         self.draw_configuracoes()
         self.draw_eventos()
         return self.pages
@@ -201,18 +210,73 @@ class RdoPdfRenderer:
 
         d.line([x, 232, x + header_w, 232], fill=BLACK, width=5)
 
-        info_y = y + 110
-        turno = (getattr(self.rdo, "turno", None) or "").strip()
-        operador = (getattr(self.rdo, "operador", None) or "").strip()
-        if turno:
-            d.text((x + 8, info_y), f"Turno: {turno}", font=FONT_18, fill=BLACK)
-            info_y += 24
-        if operador:
-            d.text((x + 8, info_y), f"Operador: {operador}", font=FONT_18, fill=BLACK)
-
     def draw_logo_fallback(self, x, y):
         self.draw.rectangle([x, y, x + 270, y + 95], fill=BLUE)
         self.draw.text((x + 28, y + 28), "Rialma S.A", font=FONT_28_B, fill=WHITE)
+
+    def _linhas_turnos(self):
+        turno = re.sub(r"\s+", " ", _texto(getattr(self.rdo, "turno", None))).strip()
+        operador = _texto(getattr(self.rdo, "operador", None)).strip()
+        turno_norm = turno.lower()
+        operador_norm = operador.lower()
+
+        indice_selecionado = None
+        if turno_norm:
+            for idx, (turno_padrao, _) in enumerate(TURNOS_PADRAO):
+                if turno_padrao.lower() == turno_norm:
+                    indice_selecionado = idx
+                    break
+        elif operador_norm:
+            for idx, (_, operador_padrao) in enumerate(TURNOS_PADRAO):
+                if operador_padrao.lower() == operador_norm:
+                    indice_selecionado = idx
+                    break
+
+        linhas = []
+        for idx, (turno_padrao, operador_padrao) in enumerate(TURNOS_PADRAO):
+            selecionado = idx == indice_selecionado
+            if selecionado and operador:
+                operador_padrao = operador
+            linhas.append((turno_padrao, operador_padrao, selecionado))
+
+        if turno and indice_selecionado is None:
+            linhas.append((turno, operador, True))
+        return linhas
+
+    def draw_turnos(self):
+        linhas = self._linhas_turnos()
+        table_x = MARGIN_X
+        table_w = PAGE_W - 2 * MARGIN_X
+        d = self.draw
+        self.ensure_space(56 + 36 + len(linhas) * 38 + 30)
+
+        y = self.y
+        d.rectangle([table_x, y, table_x + table_w, y + 56], fill=BLUE, outline=BLACK, width=3)
+        self.draw_centered((table_x, y, table_x + table_w, y + 56), "Tabela de Turnos", FONT_22_B, WHITE)
+        y += 56
+
+        widths = [340, 420, table_w - 760]
+        headers = ["Turno", "Operador", "Selecionado"]
+        x = table_x
+        for width, header in zip(widths, headers):
+            d.rectangle([x, y, x + width, y + 36], outline=BLACK, width=1)
+            self.draw_centered((x, y, x + width, y + 36), header, FONT_18_B)
+            x += width
+        y += 36
+
+        for turno, operador, selecionado in linhas:
+            if selecionado:
+                d.rectangle([table_x, y, table_x + table_w, y + 38], fill=(222, 235, 247))
+            valores = [turno, operador, "X" if selecionado else ""]
+            x = table_x
+            for width, valor in zip(widths, valores):
+                d.rectangle([x, y, x + width, y + 38], outline=BLACK, width=1)
+                fonte = FONT_18_B if selecionado else FONT_18
+                self.draw_centered((x + 4, y, x + width - 4, y + 38), valor, fonte)
+                x += width
+            y += 38
+
+        self.y = y + 30
 
     def draw_configuracoes(self):
         configuracoes = sorted(self.rdo.configuracoes, key=lambda item: (item.ordem or 0, item.periodo_inicio, item.id_configuracao or 0))
