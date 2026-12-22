@@ -22,6 +22,8 @@ from auth import auth
 from analytics import analytics
 from problemas_tipicos import routes as problemas_tipicos_routes
 from problemas_tipicos import migracoes as problemas_tipicos_migracoes
+from consulta_operacional import routes as consulta_operacional_routes
+from consulta_operacional import migracoes as consulta_operacional_migracoes
 from relatorio_manutencao import routes as relatorio_manutencao_routes
 from relatorio_manutencao import analysis_routes as relatorio_manutencao_analysis_routes
 from relatorio_manutencao import models as relatorio_manutencao_models
@@ -109,6 +111,7 @@ try:
     engenharia_protecao_migracoes.aplicar_migracoes(db)
     problemas_tipicos_migracoes.aplicar_migracoes(db)
     unifilar_migracoes.aplicar_migracoes(db)
+    consulta_operacional_migracoes.aplicar_migracoes(db)
     inspecoes.garantir_colunas_inspecao(db)
     coluna_numero_ss_os = db.execute(
         text("SHOW COLUMNS FROM ordem_servico LIKE 'numero_ss'")
@@ -188,6 +191,7 @@ app.include_router(relatorio_manutencao_routes.router)
 app.include_router(csd_monitor_routes.router)
 app.include_router(engenharia_protecao_routes.router)
 app.include_router(unifilar_routes.router)
+app.include_router(consulta_operacional_routes.router)
 
 
 
