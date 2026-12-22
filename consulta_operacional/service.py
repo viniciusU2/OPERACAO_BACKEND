@@ -412,86 +412,240 @@ def _temas_por_texto(termo: str) -> list[str]:
     ]
 
 
+def _variantes_busca(termo: str) -> list[str]:
+    """Variantes do termo para códigos ONS escritos com ponto ou hífen.
+
+    Ex.: ``io.pm`` também casa com ``io-pm`` (IO-PM.NE.5NE), sem alterar a
+    regra de expansão de termos de ``_termos_busca``.
+    """
+    variantes = [termo]
+    if "." in termo:
+        alternativo = termo.replace(".", "-")
+        if alternativo and alternativo not in variantes:
+            variantes.append(alternativo)
+    return variantes
+
+
+def _like_algum(coluna, variantes: list[str]):
+    return or_(*[_like(coluna, variante) for variante in variantes])
+
+
+def _temas_in(coluna, variantes: list[str]):
+    temas: list[str] = []
+    for variante in variantes:
+        for tema in _temas_por_texto(variante):
+            if tema not in temas:
+                temas.append(tema)
+    return coluna.in_(temas) if temas else None
+
+
+def _combinar_pesos(pesos: list):
+    total = None
+    for peso in pesos:
+        total = peso if total is None else total + peso
+    return total
+
+
 def _condicao_busca_documento(termo: str):
+    variantes = _variantes_busca(termo)
     campos = [
-        _like(ConsultaDocumento.codigo, termo),
-        _like(ConsultaDocumento.titulo, termo),
-        _like(ConsultaDocumento.descricao, termo),
-        _like(ConsultaDocumento.palavras_chave, termo),
-        _like(ConsultaDocumento.orgao_emissor, termo),
-        _like(ConsultaDocumento.revisao, termo),
-        _like(ConsultaDocumento.tema, termo),
-        _like(ConsultaDocumento.conteudo_rag, termo),
+        _like_algum(ConsultaDocumento.codigo, variantes),
+        _like_algum(ConsultaDocumento.titulo, variantes),
+        _like_algum(ConsultaDocumento.descricao, variantes),
+        _like_algum(ConsultaDocumento.palavras_chave, variantes),
+        _like_algum(ConsultaDocumento.orgao_emissor, variantes),
+        _like_algum(ConsultaDocumento.revisao, variantes),
+        _like_algum(ConsultaDocumento.tema, variantes),
+        _like_algum(ConsultaDocumento.conteudo_rag, variantes),
         ConsultaDocumento.instalacoes.any(
             or_(
-                _like(Subestacao.nome, termo),
-                _like(Subestacao.localizacao, termo),
+                *[
+                    or_(
+                        _like(Subestacao.nome, variante),
+                        _like(Subestacao.localizacao, variante),
+                    )
+                    for variante in variantes
+                ]
             )
         ),
     ]
-    temas = _temas_por_texto(termo)
-    if temas:
-        campos.append(ConsultaDocumento.tema.in_(temas))
+    temas = _temas_in(ConsultaDocumento.tema, variantes)
+    if temas is not None:
+        campos.append(temas)
     return or_(*campos)
 
 
 def _condicao_busca_guia(termo: str):
+    variantes = _variantes_busca(termo)
     campos = [
-        _like(ConsultaGuia.titulo, termo),
-        _like(ConsultaGuia.descricao, termo),
-        _like(ConsultaGuia.situacao_operacional, termo),
-        _like(ConsultaGuia.informacoes_principais, termo),
-        _like(ConsultaGuia.referencias_paginas, termo),
-        _like(ConsultaGuia.restricoes_observacoes, termo),
-        _like(ConsultaGuia.palavras_chave, termo),
-        _like(ConsultaGuia.tema, termo),
+        _like_algum(ConsultaGuia.titulo, variantes),
+        _like_algum(ConsultaGuia.descricao, variantes),
+        _like_algum(ConsultaGuia.situacao_operacional, variantes),
+        _like_algum(ConsultaGuia.informacoes_principais, variantes),
+        _like_algum(ConsultaGuia.referencias_paginas, variantes),
+        _like_algum(ConsultaGuia.restricoes_observacoes, variantes),
+        _like_algum(ConsultaGuia.palavras_chave, variantes),
+        _like_algum(ConsultaGuia.tema, variantes),
         ConsultaGuia.instalacoes.any(
             or_(
-                _like(Subestacao.nome, termo),
-                _like(Subestacao.localizacao, termo),
+                *[
+                    or_(
+                        _like(Subestacao.nome, variante),
+                        _like(Subestacao.localizacao, variante),
+                    )
+                    for variante in variantes
+                ]
             )
         ),
         ConsultaGuia.documentos_referencia.any(
             or_(
-                _like(ConsultaDocumento.codigo, termo),
-                _like(ConsultaDocumento.titulo, termo),
+                *[
+                    or_(
+                        _like(ConsultaDocumento.codigo, variante),
+                        _like(ConsultaDocumento.titulo, variante),
+                    )
+                    for variante in variantes
+                ]
             )
         ),
     ]
-    temas = _temas_por_texto(termo)
-    if temas:
-        campos.append(ConsultaGuia.tema.in_(temas))
+    temas = _temas_in(ConsultaGuia.tema, variantes)
+    if temas is not None:
+        campos.append(temas)
     return or_(*campos)
 
 
-def _aplicar_busca_em_query(query, q: Optional[str], construtor_condicao):
-    """Aplica a busca textual com relaxamento progressivo.
+def _peso_termo_documento(termo: str):
+    variantes = _variantes_busca(termo)
+    cond_texto = or_(
+        _like_algum(ConsultaDocumento.descricao, variantes),
+        _like_algum(ConsultaDocumento.palavras_chave, variantes),
+        _like_algum(ConsultaDocumento.tema, variantes),
+        _like_algum(ConsultaDocumento.orgao_emissor, variantes),
+        _like_algum(ConsultaDocumento.revisao, variantes),
+    )
+    temas = _temas_in(ConsultaDocumento.tema, variantes)
+    if temas is not None:
+        cond_texto = or_(cond_texto, temas)
+    cond_instalacao = ConsultaDocumento.instalacoes.any(
+        or_(
+            *[
+                or_(
+                    _like(Subestacao.nome, variante),
+                    _like(Subestacao.localizacao, variante),
+                )
+                for variante in variantes
+            ]
+        )
+    )
+    return case(
+        (
+            func.lower(func.coalesce(ConsultaDocumento.codigo, "")).in_(variantes),
+            100,
+        ),
+        (_like_algum(ConsultaDocumento.codigo, variantes), 60),
+        (_like_algum(ConsultaDocumento.titulo, variantes), 35),
+        (cond_texto, 20),
+        (cond_instalacao, 8),
+        (_like_algum(ConsultaDocumento.conteudo_rag, variantes), 4),
+        else_=0,
+    )
+
+
+def _peso_termo_guia(termo: str):
+    variantes = _variantes_busca(termo)
+    cond_texto = or_(
+        _like_algum(ConsultaGuia.descricao, variantes),
+        _like_algum(ConsultaGuia.situacao_operacional, variantes),
+        _like_algum(ConsultaGuia.informacoes_principais, variantes),
+        _like_algum(ConsultaGuia.referencias_paginas, variantes),
+        _like_algum(ConsultaGuia.restricoes_observacoes, variantes),
+        _like_algum(ConsultaGuia.palavras_chave, variantes),
+        _like_algum(ConsultaGuia.tema, variantes),
+    )
+    temas = _temas_in(ConsultaGuia.tema, variantes)
+    if temas is not None:
+        cond_texto = or_(cond_texto, temas)
+    cond_documentos = ConsultaGuia.documentos_referencia.any(
+        or_(
+            *[
+                or_(
+                    _like(ConsultaDocumento.codigo, variante),
+                    _like(ConsultaDocumento.titulo, variante),
+                )
+                for variante in variantes
+            ]
+        )
+    )
+    cond_instalacao = ConsultaGuia.instalacoes.any(
+        or_(
+            *[
+                or_(
+                    _like(Subestacao.nome, variante),
+                    _like(Subestacao.localizacao, variante),
+                )
+                for variante in variantes
+            ]
+        )
+    )
+    return case(
+        (_like_algum(ConsultaGuia.titulo, variantes), 50),
+        (cond_texto, 25),
+        (cond_documentos, 15),
+        (cond_instalacao, 8),
+        else_=0,
+    )
+
+
+def _pontuacao_busca_documento(termos: list[str]):
+    return _combinar_pesos([_peso_termo_documento(termo) for termo in termos])
+
+
+def _pontuacao_busca_guia(termos: list[str]):
+    return _combinar_pesos([_peso_termo_guia(termo) for termo in termos])
+
+
+def _aplicar_busca_em_query(
+    query, q: Optional[str], construtor_condicao, construtor_pontuacao=None
+):
+    """Aplica a busca textual com relaxamento progressivo e relevância.
 
     1. Todos os termos são exigidos (AND). É o caminho para consultas exatas,
        como um código documental (``RO-EP.BR.01.``).
-    2. Se nenhum registro casar com todos os termos (ex.: ``IO.PM da SE BJD``
-       antes de o documento IO.PM existir), relaxa para "qualquer termo",
-       ordenando primeiro os registros que atendem a mais termos.
+    2. Se nenhum registro casar com todos os termos (ex.: ``IO.PM da SE BJD``,
+       cujo código oficial usa hífen), relaxa para "qualquer termo", ordenando
+       primeiro os registros mais relevantes (código/título antes de texto
+       integral e instalação).
     """
     termos = _termos_busca(q)
     if not termos:
         return query
     condicoes = [construtor_condicao(termo) for termo in termos]
     if len(condicoes) == 1:
-        return query.filter(condicoes[0])
-    estrita = query.filter(and_(*condicoes))
-    if estrita.limit(1).first() is not None:
-        return estrita
-    pontuacao = sum(case((condicao, 1), else_=0) for condicao in condicoes)
-    return query.filter(or_(*condicoes)).order_by(pontuacao.desc())
+        query = query.filter(condicoes[0])
+    else:
+        estrita = query.filter(and_(*condicoes))
+        if estrita.limit(1).first() is not None:
+            query = estrita
+        else:
+            query = query.filter(or_(*condicoes))
+    if construtor_pontuacao is not None:
+        pontuacao = construtor_pontuacao(termos)
+        if pontuacao is not None:
+            query = query.order_by(pontuacao.desc())
+    return query
 
 
 def _aplicar_busca_documentos(query, q: Optional[str]):
-    return _aplicar_busca_em_query(query, q, _condicao_busca_documento)
+    return _aplicar_busca_em_query(
+        query, q, _condicao_busca_documento, _pontuacao_busca_documento
+    )
 
 
 def _aplicar_busca_guias(query, q: Optional[str]):
-    return _aplicar_busca_em_query(query, q, _condicao_busca_guia)
+    return _aplicar_busca_em_query(
+        query, q, _condicao_busca_guia, _pontuacao_busca_guia
+    )
 
 
 def _query_documentos(
@@ -524,7 +678,20 @@ def _query_documentos(
             )
         )
     if busca and busca.strip():
-        query = _aplicar_busca_documentos(query, busca)
+        termos_busca = _termos_busca(busca)
+        codigo_exato = False
+        if len(termos_busca) == 1:
+            # Consulta de código exato (ex.: RO-EP.BR.01.) devolve o próprio
+            # documento, sem misturar outros documentos que apenas o citam.
+            exata = query.filter(
+                func.lower(func.coalesce(ConsultaDocumento.codigo, ""))
+                == termos_busca[0]
+            )
+            if exata.limit(1).first() is not None:
+                query = exata
+                codigo_exato = True
+        if not codigo_exato:
+            query = _aplicar_busca_documentos(query, busca)
     return query.order_by(
         ConsultaDocumento.atualizado_em.desc(), ConsultaDocumento.id_documento.desc()
     )

@@ -161,6 +161,13 @@ class TermosBuscaTests(unittest.TestCase):
     def test_termos_repetidos_sao_únicos(self):
         self.assertEqual(service._termos_busca("BJD bjd"), ["bjd"])
 
+    def test_variantes_ponto_para_hifen(self):
+        self.assertEqual(service._variantes_busca("io.pm"), ["io.pm", "io-pm"])
+
+    def test_variantes_sem_ponto_nao_muda(self):
+        self.assertEqual(service._variantes_busca("bjd"), ["bjd"])
+        self.assertEqual(service._variantes_busca("io-pm"), ["io-pm"])
+
 
 class TemasPorTextoTests(unittest.TestCase):
     def test_encontra_tema_por_label(self):
