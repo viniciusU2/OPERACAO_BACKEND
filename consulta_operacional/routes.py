@@ -46,8 +46,11 @@ ExclusaoUsuario = Depends(require_roles(*catalogo.ROLES_EXCLUSAO))
 
 
 @router.get("/opcoes", response_model=schemas.OpcoesResponse)
-def obter_opcoes(_usuario: Usuario = LeituraUsuario):
-    return service.obter_opcoes()
+def obter_opcoes(
+    _usuario: Usuario = LeituraUsuario,
+    db: Session = Depends(get_db),
+):
+    return service.obter_opcoes(db)
 
 
 @router.get("/busca", response_model=schemas.BuscaResponse)
@@ -421,15 +424,27 @@ def detalhar_instalacao(
 
 
 # ---------------------------------------------------------------------------
-# Preparação para RAG
+# Pesquisa inteligente (RAG híbrido com referências verificáveis)
 # ---------------------------------------------------------------------------
 
 
+@router.get("/rag/pesquisa", response_model=schemas.RagBuscaResponse)
 @router.get("/rag/trechos", response_model=schemas.RagBuscaResponse)
-def buscar_trechos_rag(
+def pesquisar_trechos_rag(
     q: str = Query(..., min_length=1, description="Consulta em linguagem natural"),
     limite: int = Query(10, ge=1, le=50),
+    categoria: Optional[str] = Query(None, description="Filtro por categoria documental"),
+    tema: Optional[str] = Query(None, description="Filtro por tema operacional"),
+    id_subestacao: Optional[int] = Query(None, description="Filtro por instalação"),
     usuario: Usuario = LeituraUsuario,
     db: Session = Depends(get_db),
 ):
-    return service.buscar_trechos_rag(db, usuario, q, limite=limite)
+    return service.buscar_trechos_rag(
+        db,
+        usuario,
+        q,
+        limite=limite,
+        categoria=categoria,
+        tema=tema,
+        id_subestacao=id_subestacao,
+    )

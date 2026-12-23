@@ -221,9 +221,9 @@ class ConsultaGuia(Base):
 class ConsultaRagTrecho(Base):
     """Trechos indexáveis de documentos/guias.
 
-    Estrutura preparada para uma futura camada de embeddings/RAG: cada trecho
-    guarda origem, referência, posição e conteúdo; o campo `embedding_json`
-    fica reservado para o vetor gerado por um modelo futuro.
+    Cada trecho guarda origem, referência, páginas inicial/final e conteúdo,
+    além do vetor de embedding local (``embedding_json``) e o nome do modelo
+    usado (``embedding_modelo``) para a busca híbrida.
     """
 
     __tablename__ = "consulta_rag_trecho"
@@ -242,4 +242,5 @@ class ConsultaRagTrecho(Base):
     pagina_fim = Column(Integer, nullable=True)
     conteudo = Column(TEXTO_LONGO, nullable=False)
     embedding_json = Column(Text, nullable=True)
+    embedding_modelo = Column(String(40), nullable=True)
     criado_em = Column(DateTime, nullable=False, default=datetime.utcnow)

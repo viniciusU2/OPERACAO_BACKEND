@@ -21,8 +21,10 @@ class RagInfo(BaseModel):
     habilitado: bool = False
     modo: str = "preparacao"
     descricao: str = (
-        "Estrutura de trechos documentais preparada para futura pesquisa inteligente (RAG). "
-        "A IA não substitui instruções oficiais nem autoriza manobras."
+        "Pesquisa inteligente sobre trechos de documentos publicados e guias aprovados, "
+        "com busca híbrida (lexical + semântica) e referências verificáveis. "
+        "Não há geração de texto por IA; o conteúdo não substitui as instruções oficiais "
+        "nem autoriza manobras."
     )
 
 
@@ -197,21 +199,38 @@ class InstalacaoDetalhe(InstalacaoResumo):
 class RagTrechoResponse(BaseModel):
     origem_tipo: str
     origem_id: int
+    codigo: Optional[str] = None
     referencia: Optional[str] = None
     titulo: Optional[str] = None
+    categoria: Optional[str] = None
+    categoria_label: Optional[str] = None
+    tema: Optional[str] = None
+    tema_label: Optional[str] = None
+    revisao: Optional[str] = None
+    orgao_emissor: Optional[str] = None
     pagina_inicio: Optional[int] = None
     pagina_fim: Optional[int] = None
     conteudo: str
     score: float = 0
+    score_lexical: float = 0
+    score_semantico: float = 0
+    tem_arquivo: bool = False
+    url_externa: Optional[str] = None
+    link_documento_oficial: Optional[str] = None
+    instalacoes: list[str] = Field(default_factory=list)
 
 
 class RagBuscaResponse(BaseModel):
     consulta: str
     total: int = 0
+    modo: str = "hibrido_lexical_semantico"
     trechos: list[RagTrechoResponse] = Field(default_factory=list)
+    mensagem: Optional[str] = None
     aviso: str = (
-        "Trechos retornados exclusivamente dos documentos e guias publicados no ENGVI. "
-        "A pesquisa inteligente com IA está em preparação e não substitui as instruções oficiais."
+        "Trechos retornados exclusivamente de documentos publicados e guias aprovados no ENGVI, "
+        "com busca híbrida (lexical + semântica) e referências verificáveis. "
+        "Não há geração de texto por IA; o conteúdo não substitui as instruções oficiais "
+        "nem autoriza manobras."
     )
 
 

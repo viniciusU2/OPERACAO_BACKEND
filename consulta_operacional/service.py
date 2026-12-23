@@ -1,9 +1,16 @@
 """Regras de negócio da Central de Consulta Operacional."""
 
+import base64
 import json
+import math
 import os
 import re
+import sys
+import time
 import unicodedata
+import zlib
+from array import array
+from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -12,7 +19,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, load_only, noload, selectinload
 
 from consulta_operacional import catalogo, schemas
 from consulta_operacional.models import (
@@ -37,6 +44,100 @@ PASTA_UPLOADS = Path(
 TAMANHO_MAXIMO_ARQUIVO = 60 * 1024 * 1024
 TAMANHO_TRECHO = 1200
 SOBREPOSICAO_TRECHO = 150
+
+# Embeddings locais determinísticos (sem API/serviço externo): feature hashing
+# de palavras, bigramas, códigos e n-gramas de caracteres, normalizado em L2.
+EMBEDDING_MODELO = "hash-v1"
+EMBEDDING_DIMENSAO = 1024
+# Similaridade mínima (cosseno) para aceitar trecho encontrado apenas por
+# similaridade semântica (sem nenhuma correspondência lexical).
+LIMIAR_SEMANTICO_RAG = 0.24
+_PESO_LEXICAL_RAG = 0.80
+_PESO_SEMANTICO_RAG = 0.20
+_ESCALA_SEMANTICA_RAG = 1.0 / 0.55
+# Peso máximo de trechos encontrados apenas por similaridade semântica.
+_PESO_SOMENTE_SEMANTICO_RAG = 0.60
+# Quantidade máxima de candidatos lexicais pontuados por consulta.
+_LIMITE_CANDIDATOS_LEXICOS_RAG = 300
+# Relevância mínima para aceitar um resultado da pesquisa inteligente; evita
+# devolver trechos fracos (um termo comum isolado) como se fossem evidência.
+_SCORE_MINIMO_RAG = 0.16
+
+# Palavras adicionais (perguntas em linguagem natural) ignoradas na pesquisa
+# inteligente. Mantém-se "se" porque é a sigla de subestação no ENGVI.
+STOPWORDS_RAG = frozenset(
+    {
+        "como",
+        "qual",
+        "quais",
+        "quando",
+        "onde",
+        "porque",
+        "por",
+        "apos",
+        "antes",
+        "durante",
+        "entre",
+        "pode",
+        "podem",
+        "deve",
+        "devem",
+        "fazer",
+        "feito",
+        "faz",
+        "ser",
+        "sao",
+        "esta",
+        "estao",
+        "este",
+        "isso",
+        "isto",
+        "seu",
+        "sua",
+        "seus",
+        "suas",
+        "mais",
+        "menos",
+        "muito",
+        "pouco",
+        "entao",
+        "tambem",
+        "apenas",
+        "cada",
+        "todo",
+        "toda",
+        "todos",
+        "todas",
+        "outro",
+        "outra",
+        "preciso",
+        "quero",
+        "saber",
+        "realizar",
+        "realiza",
+        "proceder",
+        "sem",
+        "tratar",
+        "trata",
+        "existe",
+        "ha",
+    }
+)
+
+# Palavras vazias usadas apenas nas features dos embeddings (não afetam a
+# busca lexical nem os filtros).
+STOPWORDS_EMBEDDING = frozenset(
+    {
+        "a", "o", "as", "os", "ao", "aos", "de", "da", "do", "das", "dos",
+        "em", "no", "na", "nos", "nas", "para", "por", "com", "e", "ou",
+        "um", "uma", "uns", "umas", "que", "se", "como", "qual", "quais",
+        "quando", "onde", "porque", "apos", "antes", "durante", "entre",
+        "pode", "podem", "deve", "devem", "ser", "sao", "esta", "estao",
+        "seu", "sua", "seus", "suas", "mais", "menos", "muito", "pouco",
+        "entao", "tambem", "apenas", "cada", "todo", "toda", "todos",
+        "todas", "outro", "outra", "isso", "isto", "nao", "sim",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +392,46 @@ def serializar_guia(
 # Opções e serialização de listas
 # ---------------------------------------------------------------------------
 
-def obter_opcoes() -> schemas.OpcoesResponse:
+def obter_opcoes(db: Optional[Session] = None) -> schemas.OpcoesResponse:
+    rag = schemas.RagInfo(
+        habilitado=False,
+        modo="preparacao",
+        descricao=(
+            "Estrutura de trechos documentais preparada para pesquisa inteligente (RAG). "
+            "A IA não substitui instruções oficiais nem autoriza manobras."
+        ),
+    )
+    if db is not None:
+        try:
+            total_embeddings = (
+                db.query(func.count(ConsultaRagTrecho.id_trecho))
+                .filter(ConsultaRagTrecho.embedding_modelo == EMBEDDING_MODELO)
+                .scalar()
+                or 0
+            )
+        except Exception:
+            total_embeddings = 0
+        if total_embeddings:
+            rag = schemas.RagInfo(
+                habilitado=True,
+                modo="hibrido_lexical_semantico",
+                descricao=(
+                    "Pesquisa inteligente disponível: busca híbrida (lexical + semântica) "
+                    "em trechos de documentos publicados e guias aprovados, com referências "
+                    "verificáveis. Não há geração de texto por IA; o conteúdo não substitui "
+                    "as instruções oficiais nem autoriza manobras."
+                ),
+            )
+        else:
+            rag = schemas.RagInfo(
+                habilitado=True,
+                modo="lexical",
+                descricao=(
+                    "Pesquisa inteligente disponível no modo lexical (embeddings ainda não "
+                    "indexados). O conteúdo não substitui as instruções oficiais nem "
+                    "autoriza manobras."
+                ),
+            )
     return schemas.OpcoesResponse(
         categorias=[schemas.CategoriaOption(**item) for item in catalogo.CATEGORIAS_DOCUMENTO],
         temas=[schemas.TemaOption(**item) for item in catalogo.TEMAS_OPERACIONAIS],
@@ -300,7 +440,7 @@ def obter_opcoes() -> schemas.OpcoesResponse:
             schemas.CategoriaOption(**item) for item in catalogo.STATUS_DOCUMENTO
         ],
         status_guia=[schemas.CategoriaOption(**item) for item in catalogo.STATUS_GUIA],
-        rag=schemas.RagInfo(),
+        rag=rag,
     )
 
 
@@ -402,6 +542,16 @@ def _curto(valor: Optional[str]) -> str:
 
 def _like(coluna, termo: str):
     return func.lower(func.coalesce(coluna, "")).like(f"%{termo}%")
+
+
+def _like_rag(coluna, termo: str):
+    """LIKE em texto normalizado do RAG.
+
+    A coluna ``conteudo`` é ``NOT NULL`` e usa collation ``*_ai_ci`` do banco
+    (maiúsculas/minúsculas e acentos já são ignorados), o que evita aplicar
+    ``LOWER(COALESCE(...))`` sobre todos os trechos a cada consulta.
+    """
+    return coluna.like(f"%{termo}%")
 
 
 def _temas_por_texto(termo: str) -> list[str]:
@@ -869,11 +1019,673 @@ def gerar_trechos(
     return [trecho for trecho in trechos if trecho]
 
 
+# ---------------------------------------------------------------------------
+# Extração paginada de PDF e embeddings locais
+# ---------------------------------------------------------------------------
+
+def _limpar_texto_pagina(texto: str) -> str:
+    texto = texto or ""
+    for marcador in ("\uf0b7", "\uf0a7", "\uf0d8", "\uf0fc"):
+        texto = texto.replace(marcador, "• ")
+    texto = "".join(
+        ch for ch in texto if ch not in "\x00" and not ("\ue000" <= ch <= "\uf8ff")
+    )
+    texto = texto.replace("\u00a0", " ")
+    texto = re.sub(r"[ \t]+\n", "\n", texto)
+    texto = re.sub(r"\n{3,}", "\n\n", texto)
+    return texto.strip()
+
+
+def extrair_paginas_pdf(
+    conteudo: Optional[bytes] = None,
+    caminho: Optional[Path] = None,
+) -> list[str]:
+    """Extrai o texto de cada página do PDF (mantendo o índice das páginas)."""
+    if conteudo is None and caminho is None:
+        return []
+    if conteudo is None and not Path(caminho).is_file():
+        return []
+    try:
+        import pymupdf as fitz  # type: ignore
+    except ImportError:
+        try:
+            import fitz  # type: ignore
+        except ImportError:
+            return []
+    try:
+        if conteudo is not None:
+            documento = fitz.open(stream=conteudo, filetype="pdf")
+        else:
+            documento = fitz.open(str(caminho))
+    except Exception:
+        return []
+    try:
+        paginas: list[str] = []
+        for pagina in documento:
+            paginas.append(_limpar_texto_pagina(pagina.get_text("text") or ""))
+        return paginas
+    except Exception:
+        return []
+    finally:
+        documento.close()
+
+
+def gerar_trechos_paginados(
+    paginas: list[str],
+    tamanho: int = TAMANHO_TRECHO,
+    sobreposicao: int = SOBREPOSICAO_TRECHO,
+) -> list[tuple[str, int, int]]:
+    """Gera trechos preservando a página inicial e final de cada trecho."""
+    blocos: list[tuple[str, int]] = []
+    for indice, pagina in enumerate(paginas or [], start=1):
+        normalizada = re.sub(r"\r\n?", "\n", pagina or "").strip()
+        if not normalizada:
+            continue
+        paragrafos = [
+            p.strip() for p in re.split(r"\n\s*\n", normalizada) if p.strip()
+        ]
+        for paragrafo in paragrafos:
+            if len(paragrafo) > tamanho:
+                inicio = 0
+                while inicio < len(paragrafo):
+                    fim = inicio + tamanho
+                    segmento = paragrafo[inicio:fim].strip()
+                    if segmento:
+                        blocos.append((segmento, indice))
+                    if fim >= len(paragrafo):
+                        break
+                    inicio = fim - sobreposicao
+            else:
+                blocos.append((paragrafo, indice))
+
+    trechos: list[tuple[str, int, int]] = []
+    atual = ""
+    pagina_inicio: Optional[int] = None
+    pagina_fim: Optional[int] = None
+    for bloco, pagina_num in blocos:
+        candidato = f"{atual}\n\n{bloco}" if atual else bloco
+        if len(candidato) <= tamanho:
+            atual = candidato
+            if pagina_inicio is None:
+                pagina_inicio = pagina_num
+            pagina_fim = pagina_num
+        else:
+            if atual and pagina_inicio is not None and pagina_fim is not None:
+                trechos.append((atual, pagina_inicio, pagina_fim))
+            atual = bloco
+            pagina_inicio = pagina_num
+            pagina_fim = pagina_num
+    if atual and pagina_inicio is not None and pagina_fim is not None:
+        trechos.append((atual, pagina_inicio, pagina_fim))
+    return trechos
+
+
+def _paginas_documento(doc: ConsultaDocumento) -> Optional[list[str]]:
+    """Devolve páginas do PDF (ou texto separado por ``\\f``), se disponíveis."""
+    caminho = caminho_arquivo_documento(doc)
+    if caminho and caminho.suffix.lower() == ".pdf":
+        try:
+            paginas = extrair_paginas_pdf(caminho=caminho)
+        except Exception:
+            paginas = []
+        if any((pagina or "").strip() for pagina in paginas):
+            return paginas
+    texto = (doc.conteudo_rag or "").strip() or (doc.descricao or "").strip()
+    if texto and "\f" in texto:
+        return texto.split("\f")
+    return None
+
+
+def _obter_numpy():
+    try:
+        import numpy as np  # type: ignore
+
+        return np
+    except Exception:  # pragma: no cover - fallback sem numpy
+        return None
+
+
+def _features_embedding(texto: Optional[str]) -> dict[str, float]:
+    bruto = (
+        normalizar_texto(texto)
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("−", "-")
+    )
+    if not bruto:
+        return {}
+    tokens = re.findall(r"[a-z0-9]+", bruto)
+    uteis = [
+        token
+        for token in tokens
+        if len(token) >= 2 and token not in STOPWORDS_EMBEDDING
+    ]
+    features: dict[str, float] = {}
+
+    def adicionar(chave: str, peso: float) -> None:
+        features[chave] = features.get(chave, 0.0) + peso
+
+    for token in uteis:
+        adicionar(f"w:{token}", 1.0)
+    for indice in range(len(uteis) - 1):
+        adicionar(f"b:{uteis[indice]}_{uteis[indice + 1]}", 0.7)
+    for codigo in re.findall(r"[a-z0-9]+(?:[.\-][a-z0-9]+)+", bruto):
+        adicionar(f"c:{codigo}", 1.4)
+        for parte in re.split(r"[.\-]", codigo):
+            if parte and len(parte) >= 2 and parte not in STOPWORDS_EMBEDDING:
+                adicionar(f"w:{parte}", 0.55)
+    for token in uteis:
+        if len(token) >= 5:
+            for indice in range(len(token) - 3):
+                adicionar(f"g:{token[indice:indice + 4]}", 0.35)
+    return features
+
+
+def gerar_vetor_embedding(texto: Optional[str]) -> list[float]:
+    """Gera embedding local determinístico (feature hashing + normalização L2)."""
+    vetor = [0.0] * EMBEDDING_DIMENSAO
+    for chave, peso in _features_embedding(texto).items():
+        hash_ = zlib.crc32(chave.encode("utf-8")) & 0xFFFFFFFF
+        indice = hash_ % EMBEDDING_DIMENSAO
+        sinal = 1.0 if ((hash_ >> 16) & 1) == 0 else -1.0
+        vetor[indice] += sinal * peso
+    norma = math.sqrt(sum(valor * valor for valor in vetor))
+    if norma > 0:
+        vetor = [valor / norma for valor in vetor]
+    return vetor
+
+
+def serializar_embedding(
+    vetor: list[float], modelo: str = EMBEDDING_MODELO
+) -> str:
+    maximo = max((abs(valor) for valor in vetor), default=0.0)
+    if maximo <= 0:
+        escala = 0.0
+        quantizado = array("b", [0] * len(vetor))
+    else:
+        escala = maximo / 127.0
+        quantizado = array(
+            "b",
+            (
+                max(-127, min(127, int(round(valor / escala))))
+                for valor in vetor
+            ),
+        )
+    if sys.byteorder != "little":  # pragma: no cover
+        quantizado.byteswap()
+    payload = {
+        "modelo": modelo,
+        "dim": len(vetor),
+        "escala": escala,
+        "vetor": base64.b64encode(quantizado.tobytes()).decode("ascii"),
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def gerar_embedding_json(texto: Optional[str]) -> str:
+    return serializar_embedding(gerar_vetor_embedding(texto))
+
+
+def _parse_embedding_json(
+    payload_json: Optional[str],
+) -> Optional[tuple[str, int, float, bytes]]:
+    if not payload_json:
+        return None
+    try:
+        objeto = json.loads(payload_json)
+        if not isinstance(objeto, dict):
+            return None
+        modelo = str(objeto.get("modelo") or "")
+        dimensao = int(objeto.get("dim") or 0)
+        escala = float(objeto.get("escala") or 0.0)
+        bruto = base64.b64decode(str(objeto.get("vetor") or ""))
+    except Exception:
+        return None
+    if dimensao <= 0 or len(bruto) != dimensao:
+        return None
+    return modelo, dimensao, escala, bruto
+
+
+def decodificar_embedding(payload_json: Optional[str]) -> Optional[list[float]]:
+    parsed = _parse_embedding_json(payload_json)
+    if parsed is None:
+        return None
+    _modelo, _dimensao, escala, bruto = parsed
+    quantizado = array("b")
+    quantizado.frombytes(bruto)
+    if sys.byteorder != "little":  # pragma: no cover
+        quantizado.byteswap()
+    return [float(valor) * escala for valor in quantizado]
+
+
+def _decodificar_embedding_numpy(payload_json: Optional[str], np):
+    parsed = _parse_embedding_json(payload_json)
+    if parsed is None:
+        return None
+    _modelo, _dimensao, escala, bruto = parsed
+    return np.frombuffer(bruto, dtype=np.int8).astype(np.float32) * escala
+
+
+def similaridade_cosseno(vetor_a, vetor_b) -> float:
+    if vetor_a is None or vetor_b is None:
+        return 0.0
+    if len(vetor_a) != len(vetor_b) or not len(vetor_a):
+        return 0.0
+    produto = sum(float(a) * float(b) for a, b in zip(vetor_a, vetor_b))
+    norma_a = math.sqrt(sum(float(a) * float(a) for a in vetor_a))
+    norma_b = math.sqrt(sum(float(b) * float(b) for b in vetor_b))
+    if norma_a <= 0 or norma_b <= 0:
+        return 0.0
+    return produto / (norma_a * norma_b)
+
+
+# ---------------------------------------------------------------------------
+# RAG (indexação e busca híbrida lexical + semântica)
+# ---------------------------------------------------------------------------
+
+_CACHE_EMBEDDINGS_RAG: dict[str, Any] = {"chave": None}
+# Curto TTL para detectar reindexações feitas por outro processo sem consultar
+# a assinatura do banco a cada busca.
+_TTL_CACHE_EMBEDDINGS_RAG = 5.0
+
+
+def invalidar_cache_embeddings_rag() -> None:
+    global _CACHE_EMBEDDINGS_RAG
+    _CACHE_EMBEDDINGS_RAG = {"chave": None}
+
+
+def _assinatura_embeddings(db: Session) -> tuple:
+    try:
+        bind = db.get_bind()
+        url = str(getattr(bind, "url", "")) if bind is not None else ""
+    except Exception:  # pragma: no cover
+        url = ""
+    linha = (
+        db.query(
+            func.count(ConsultaRagTrecho.id_trecho),
+            func.max(ConsultaRagTrecho.id_trecho),
+            func.max(ConsultaRagTrecho.criado_em),
+        )
+        .filter(
+            ConsultaRagTrecho.embedding_modelo == EMBEDDING_MODELO,
+            ConsultaRagTrecho.embedding_json.isnot(None),
+        )
+        .one()
+    )
+    return (url, int(linha[0] or 0), int(linha[1] or 0), str(linha[2] or ""))
+
+
+def _carregar_cache_embeddings(db: Session) -> Optional[dict[str, Any]]:
+    global _CACHE_EMBEDDINGS_RAG
+    agora = time.monotonic()
+    cache_atual = _CACHE_EMBEDDINGS_RAG
+    if (
+        cache_atual.get("chave") is not None
+        and agora < float(cache_atual.get("expira", 0.0))
+    ):
+        return cache_atual
+    try:
+        chave = _assinatura_embeddings(db)
+    except Exception:  # pragma: no cover - degrada para busca lexical
+        return None
+    if chave[1] <= 0:
+        return None
+    if cache_atual.get("chave") == chave:
+        cache_atual["expira"] = agora + _TTL_CACHE_EMBEDDINGS_RAG
+        return cache_atual
+    try:
+        linhas = (
+            db.query(
+                ConsultaRagTrecho.id_trecho,
+                ConsultaRagTrecho.origem_tipo,
+                ConsultaRagTrecho.origem_id,
+                ConsultaRagTrecho.embedding_json,
+            )
+            .filter(
+                ConsultaRagTrecho.embedding_modelo == EMBEDDING_MODELO,
+                ConsultaRagTrecho.embedding_json.isnot(None),
+            )
+            .all()
+        )
+    except Exception:  # pragma: no cover
+        return None
+    np = _obter_numpy()
+    ids: list[int] = []
+    tipos: list[str] = []
+    origens: list[int] = []
+    vetores: list[Any] = []
+    for id_trecho, origem_tipo, origem_id, payload in linhas:
+        try:
+            vetor = (
+                _decodificar_embedding_numpy(payload, np)
+                if np is not None
+                else decodificar_embedding(payload)
+            )
+        except Exception:
+            vetor = None
+        if vetor is None:
+            continue
+        ids.append(int(id_trecho))
+        tipos.append(str(origem_tipo))
+        origens.append(int(origem_id))
+        vetores.append(vetor)
+    if not ids:
+        return None
+    if np is not None:
+        matriz = np.vstack(vetores).astype(np.float32)
+        vetores_lista = None
+    else:  # pragma: no cover - fallback sem numpy
+        matriz = None
+        vetores_lista = vetores
+    cache = {
+        "chave": chave,
+        "ids": ids,
+        "tipos": tipos,
+        "origens": origens,
+        "indice": {id_trecho: i for i, id_trecho in enumerate(ids)},
+        "matriz": matriz,
+        "vetores": vetores_lista,
+        "expira": agora + _TTL_CACHE_EMBEDDINGS_RAG,
+    }
+    _CACHE_EMBEDDINGS_RAG = cache
+    return cache
+
+
+def _termos_rag(q: Optional[str]) -> list[str]:
+    termos = _termos_busca(q)
+    return [termo for termo in termos if termo not in STOPWORDS_RAG]
+
+
+def _prefixo_flexivel_rag(termo: str) -> Optional[str]:
+    """Prefixo para casar flexões em português (recompor/recomposição...)."""
+    if len(termo) >= 5 and not re.search(r"[.\-]", termo):
+        return termo[: max(5, len(termo) - 3)]
+    return None
+
+
+def _formas_termo_rag(termo: str) -> list[str]:
+    formas: list[str] = []
+    for variante in _variantes_busca(termo):
+        # O prefixo flexível já é um LIKE parcial e cobre a forma exata;
+        # incluir as duas gera condições redundantes na consulta SQL.
+        prefixo = _prefixo_flexivel_rag(variante)
+        candidato = prefixo or variante
+        if candidato and candidato not in formas:
+            formas.append(candidato)
+    return formas
+
+
+def _construir_mapa_acentos_rag() -> dict[int, str]:
+    mapa: dict[int, str] = {}
+    for inicio, fim in ((0x00C0, 0x0250), (0x1E00, 0x1F00)):
+        for codigo in range(inicio, fim):
+            caractere = chr(codigo)
+            base = "".join(
+                parte
+                for parte in unicodedata.normalize("NFKD", caractere)
+                if not unicodedata.combining(parte)
+            )
+            if base != caractere:
+                mapa[codigo] = base
+    return mapa
+
+
+_MAPA_ACENTOS_RAG = _construir_mapa_acentos_rag()
+
+
+def _normalizar_com_travessao(texto: Optional[str]) -> str:
+    if not texto:
+        return ""
+    normalizado = (
+        texto.translate(_MAPA_ACENTOS_RAG)
+        .lower()
+        .replace("–", "-")
+        .replace("—", "-")
+        .replace("−", "-")
+    )
+    if not normalizado.isascii():
+        normalizado = "".join(
+            caractere
+            for caractere in unicodedata.normalize("NFKD", normalizado)
+            if not unicodedata.combining(caractere)
+        )
+    return " ".join(normalizado.split())
+
+
+def _compilar_padroes_termo_rag(termo: str) -> list[re.Pattern]:
+    padroes: list[re.Pattern] = []
+    for variante in _variantes_busca(termo):
+        if "." in variante or "-" in variante:
+            padroes.append(re.compile(re.escape(variante)))
+        else:
+            prefixo = _prefixo_flexivel_rag(variante)
+            if prefixo:
+                padroes.append(
+                    re.compile(r"(?<![a-z0-9])" + re.escape(prefixo))
+                )
+            else:
+                padroes.append(
+                    re.compile(
+                        r"(?<![a-z0-9])"
+                        + re.escape(variante)
+                        + r"(?![a-z0-9])"
+                    )
+                )
+    return padroes
+
+
+def _compilar_padroes_rag(
+    termos: list[str],
+) -> list[tuple[str, list[re.Pattern]]]:
+    return [(termo, _compilar_padroes_termo_rag(termo)) for termo in termos]
+
+
+def _ocorrencias_padroes_rag(
+    padroes: list[re.Pattern], texto_norm: str
+) -> int:
+    if not texto_norm:
+        return 0
+    return max(
+        (len(padrao.findall(texto_norm)) for padrao in padroes),
+        default=0,
+    )
+
+
+def _pontuar_lexical_rag(
+    conteudo: str,
+    termos: list[str],
+    titulo: Optional[str] = None,
+    referencia: Optional[str] = None,
+    codigo: Optional[str] = None,
+    consulta: Optional[str] = None,
+    padroes: Optional[list[tuple[str, list[re.Pattern]]]] = None,
+) -> tuple[float, float, int]:
+    """Pontua um trecho pela busca lexical.
+
+    Retorna ``(score_lexical_normalizado, pontuacao_bruta, termos_casados)``.
+    """
+    if not termos:
+        return 0.0, 0.0, 0
+    if padroes is None:
+        padroes = _compilar_padroes_rag(termos)
+    texto_norm = _normalizar_com_travessao(conteudo)
+    meta_norm = _normalizar_com_travessao(
+        " ".join(parte for parte in (titulo, referencia, codigo) if parte)
+    )
+
+    pontuacao_termos = 0.0
+    casados = 0
+    for _termo, padroes_termo in padroes:
+        ocorrencias = _ocorrencias_padroes_rag(padroes_termo, texto_norm)
+        if ocorrencias <= 0:
+            continue
+        casados += 1
+        no_metadado = (
+            _ocorrencias_padroes_rag(padroes_termo, meta_norm) > 0
+        )
+        pontuacao_termos += (
+            1.0 + min(ocorrencias, 4) * 0.35 + (1.2 if no_metadado else 0.0)
+        )
+
+    bonus_codigo = 0.0
+    codigo_norm = normalizar_texto(codigo).strip()
+    consulta_norm = _normalizar_com_travessao(consulta).strip(
+        " .,;:!?()[]{}\"'"
+    )
+    if codigo_norm:
+        if consulta_norm == codigo_norm or (
+            len(codigo_norm) >= 5 and codigo_norm in consulta_norm
+        ):
+            bonus_codigo = 4.0
+        else:
+            for termo in termos:
+                for variante in _variantes_busca(termo):
+                    if variante == codigo_norm:
+                        bonus_codigo = max(bonus_codigo, 2.5)
+
+    cobertura = casados / len(termos)
+    bruto = pontuacao_termos * (0.4 + 0.6 * cobertura) + bonus_codigo
+    esperado = max(1.0, len(termos) * 3.6)
+    normalizado = min(1.0, bruto / esperado)
+    return float(normalizado), float(bruto), casados
+
+
+def _texto_casa_termos_rag(
+    texto: Optional[str],
+    termos: list[str],
+    padroes: Optional[list[tuple[str, list[re.Pattern]]]] = None,
+) -> bool:
+    norm = _normalizar_com_travessao(texto)
+    if not norm:
+        return False
+    if padroes is None:
+        padroes = _compilar_padroes_rag(termos)
+    return any(
+        any(padrao.search(norm) for padrao in padroes_termo)
+        for _termo, padroes_termo in padroes
+    )
+
+
+def _metadados_rag(
+    db: Session,
+    categoria: Optional[str] = None,
+    tema: Optional[str] = None,
+    id_subestacao: Optional[int] = None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+    docs_query = (
+        db.query(ConsultaDocumento)
+        .options(
+            load_only(
+                ConsultaDocumento.id_documento,
+                ConsultaDocumento.codigo,
+                ConsultaDocumento.titulo,
+                ConsultaDocumento.categoria,
+                ConsultaDocumento.tema,
+                ConsultaDocumento.revisao,
+                ConsultaDocumento.orgao_emissor,
+                ConsultaDocumento.arquivo_caminho,
+                ConsultaDocumento.arquivo_nome_armazenado,
+                ConsultaDocumento.url_externa,
+            ),
+            joinedload(ConsultaDocumento.instalacoes),
+        )
+        .filter(ConsultaDocumento.status == "PUBLICADO")
+    )
+    guias_query = (
+        db.query(ConsultaGuia)
+        .options(
+            load_only(
+                ConsultaGuia.id_guia,
+                ConsultaGuia.titulo,
+                ConsultaGuia.tema,
+                ConsultaGuia.link_documento_oficial,
+            ),
+            joinedload(ConsultaGuia.instalacoes),
+            noload(ConsultaGuia.documentos_referencia),
+        )
+        .filter(ConsultaGuia.status == "APROVADO")
+    )
+    if tema and tema.strip():
+        tema_limpo = tema.strip()
+        docs_query = docs_query.filter(ConsultaDocumento.tema == tema_limpo)
+        guias_query = guias_query.filter(ConsultaGuia.tema == tema_limpo)
+    if id_subestacao:
+        docs_query = docs_query.filter(
+            ConsultaDocumento.instalacoes.any(
+                Subestacao.id_subestacao == int(id_subestacao)
+            )
+        )
+        guias_query = guias_query.filter(
+            ConsultaGuia.instalacoes.any(
+                Subestacao.id_subestacao == int(id_subestacao)
+            )
+        )
+    if categoria and categoria.strip():
+        cat = categoria.strip().upper()
+        docs_query = docs_query.filter(ConsultaDocumento.categoria == cat)
+        if cat != "GUIA_CONSULTA_RAPIDA":
+            guias_query = guias_query.filter(ConsultaGuia.id_guia == -1)
+
+    metas_docs: dict[int, dict[str, Any]] = {}
+    for doc in docs_query.all():
+        metas_docs[doc.id_documento] = {
+            "origem_tipo": "DOCUMENTO",
+            "origem_id": doc.id_documento,
+            "codigo": doc.codigo,
+            "referencia": f"{doc.codigo} — {doc.titulo}",
+            "titulo": doc.titulo,
+            "categoria": doc.categoria,
+            "categoria_label": catalogo.CATEGORIAS_LABEL.get(
+                doc.categoria, doc.categoria
+            ),
+            "tema": doc.tema,
+            "tema_label": (
+                catalogo.TEMAS_LABEL.get(doc.tema) if doc.tema else None
+            ),
+            "revisao": doc.revisao,
+            "orgao_emissor": doc.orgao_emissor,
+            "tem_arquivo": bool(caminho_arquivo_documento(doc)),
+            "url_externa": doc.url_externa,
+            "link_documento_oficial": None,
+            "instalacoes": sorted(
+                inst.nome for inst in (doc.instalacoes or [])
+            ),
+        }
+
+    metas_guias: dict[int, dict[str, Any]] = {}
+    for guia in guias_query.all():
+        metas_guias[guia.id_guia] = {
+            "origem_tipo": "GUIA",
+            "origem_id": guia.id_guia,
+            "codigo": None,
+            "referencia": f"GUIA — {guia.titulo}",
+            "titulo": guia.titulo,
+            "categoria": "GUIA_CONSULTA_RAPIDA",
+            "categoria_label": catalogo.CATEGORIAS_LABEL.get(
+                "GUIA_CONSULTA_RAPIDA", "Guias de consulta rápida"
+            ),
+            "tema": guia.tema,
+            "tema_label": (
+                catalogo.TEMAS_LABEL.get(guia.tema) if guia.tema else None
+            ),
+            "revisao": None,
+            "orgao_emissor": "Guia interno de consulta operacional",
+            "tem_arquivo": False,
+            "url_externa": None,
+            "link_documento_oficial": guia.link_documento_oficial,
+            "instalacoes": sorted(
+                inst.nome for inst in (guia.instalacoes or [])
+            ),
+        }
+    return metas_docs, metas_guias
+
+
 def _remover_trechos(db: Session, origem_tipo: str, origem_id: int):
     db.query(ConsultaRagTrecho).filter(
         ConsultaRagTrecho.origem_tipo == origem_tipo,
         ConsultaRagTrecho.origem_id == origem_id,
     ).delete(synchronize_session=False)
+    invalidar_cache_embeddings_rag()
 
 
 def atualizar_trechos_documento(db: Session, doc: ConsultaDocumento):
@@ -881,10 +1693,17 @@ def atualizar_trechos_documento(db: Session, doc: ConsultaDocumento):
     if not bool(doc.permite_rag):
         return
     texto = (doc.conteudo_rag or "").strip() or (doc.descricao or "").strip()
-    if not texto:
+    paginas = _paginas_documento(doc)
+    if paginas is not None:
+        blocos = gerar_trechos_paginados(paginas)
+    elif texto:
+        blocos = [(trecho, None, None) for trecho in gerar_trechos(texto)]
+    else:
+        blocos = []
+    if not blocos:
         return
     referencia = f"{doc.codigo} — {doc.titulo}"
-    for ordem, trecho in enumerate(gerar_trechos(texto)):
+    for ordem, (trecho, pagina_inicio, pagina_fim) in enumerate(blocos):
         db.add(
             ConsultaRagTrecho(
                 origem_tipo="DOCUMENTO",
@@ -892,7 +1711,11 @@ def atualizar_trechos_documento(db: Session, doc: ConsultaDocumento):
                 ordem=ordem,
                 referencia=referencia,
                 titulo=doc.titulo,
+                pagina_inicio=pagina_inicio,
+                pagina_fim=pagina_fim,
                 conteudo=trecho,
+                embedding_json=gerar_embedding_json(trecho),
+                embedding_modelo=EMBEDDING_MODELO,
             )
         )
 
@@ -936,8 +1759,23 @@ def atualizar_trechos_guia(db: Session, guia: ConsultaGuia):
                 referencia=referencia,
                 titulo=guia.titulo,
                 conteudo=trecho,
+                embedding_json=gerar_embedding_json(trecho),
+                embedding_modelo=EMBEDDING_MODELO,
             )
         )
+
+
+def _mensagem_sem_evidencia_rag(motivo: Optional[str] = None) -> str:
+    base = (
+        "Nenhum trecho com evidência suficiente foi encontrado nos documentos "
+        "publicados e guias aprovados para esta consulta."
+    )
+    if motivo:
+        return f"{motivo} {base}"
+    return (
+        f"{base} Tente termos mais específicos, um código documental ou ajuste "
+        "os filtros aplicados."
+    )
 
 
 def buscar_trechos_rag(
@@ -945,66 +1783,358 @@ def buscar_trechos_rag(
     usuario: Optional[Usuario],
     q: str,
     limite: int = 10,
+    categoria: Optional[str] = None,
+    tema: Optional[str] = None,
+    id_subestacao: Optional[int] = None,
 ) -> schemas.RagBuscaResponse:
-    termos = _termos_busca(q)
+    consulta = (q or "").strip()
+    limite_seguro = max(1, min(int(limite or 10), 50))
+    termos = _termos_rag(consulta)
     if not termos:
-        return schemas.RagBuscaResponse(consulta=q or "", total=0, trechos=[])
-    ids_documentos = [
-        row[0]
-        for row in db.query(ConsultaDocumento.id_documento)
-        .filter(ConsultaDocumento.status == "PUBLICADO")
-        .all()
-    ]
-    ids_guias = [
-        row[0]
-        for row in db.query(ConsultaGuia.id_guia)
-        .filter(ConsultaGuia.status == "APROVADO")
-        .all()
-    ]
+        return schemas.RagBuscaResponse(
+            consulta=consulta,
+            total=0,
+            trechos=[],
+            mensagem=_mensagem_sem_evidencia_rag(
+                "Informe uma pergunta ou termos de busca mais específicos."
+            ),
+        )
+
+    metas_docs, metas_guias = _metadados_rag(
+        db, categoria=categoria, tema=tema, id_subestacao=id_subestacao
+    )
     condicoes_origem = []
-    if ids_documentos:
+    if metas_docs:
         condicoes_origem.append(
             and_(
                 ConsultaRagTrecho.origem_tipo == "DOCUMENTO",
-                ConsultaRagTrecho.origem_id.in_(ids_documentos),
+                ConsultaRagTrecho.origem_id.in_(list(metas_docs)),
             )
         )
-    if ids_guias:
+    if metas_guias:
         condicoes_origem.append(
             and_(
                 ConsultaRagTrecho.origem_tipo == "GUIA",
-                ConsultaRagTrecho.origem_id.in_(ids_guias),
+                ConsultaRagTrecho.origem_id.in_(list(metas_guias)),
             )
         )
     if not condicoes_origem:
-        return schemas.RagBuscaResponse(consulta=q or "", total=0, trechos=[])
-
-    query = db.query(ConsultaRagTrecho).filter(or_(*condicoes_origem))
-    for termo in termos:
-        query = query.filter(_like(ConsultaRagTrecho.conteudo, termo))
-    candidatos = query.limit(500).all()
-
-    def pontuar(trecho: ConsultaRagTrecho) -> float:
-        texto = normalizar_texto(trecho.conteudo)
-        return float(sum(texto.count(termo) for termo in termos))
-
-    candidatos.sort(key=lambda item: (pontuar(item), -(item.ordem or 0)), reverse=True)
-    limite_seguro = max(1, min(int(limite or 10), 50))
-    trechos = [
-        schemas.RagTrechoResponse(
-            origem_tipo=item.origem_tipo,
-            origem_id=item.origem_id,
-            referencia=item.referencia,
-            titulo=item.titulo,
-            pagina_inicio=item.pagina_inicio,
-            pagina_fim=item.pagina_fim,
-            conteudo=item.conteudo,
-            score=pontuar(item),
+        return schemas.RagBuscaResponse(
+            consulta=consulta,
+            total=0,
+            trechos=[],
+            mensagem=_mensagem_sem_evidencia_rag(
+                "Não há documentos publicados ou guias aprovados com os filtros informados."
+            ),
         )
-        for item in candidatos[:limite_seguro]
+    condicao_origem = or_(*condicoes_origem)
+
+    # 1) Candidatos lexicais (conteúdo dos trechos + metadados da origem) em
+    # uma única consulta ordenada pela quantidade de termos encontrados.
+    padroes_termos = _compilar_padroes_rag(termos)
+    condicoes_por_termo = []
+    for termo in termos:
+        formas_termo = _formas_termo_rag(termo)
+        condicoes_por_termo.append(
+            or_(
+                *[
+                    _like_rag(ConsultaRagTrecho.conteudo, forma)
+                    for forma in formas_termo
+                ]
+            )
+        )
+    origens_meta: list[tuple[str, int]] = []
+    for id_doc, meta in metas_docs.items():
+        texto_meta = " ".join(
+            [
+                str(meta.get("codigo") or ""),
+                str(meta.get("titulo") or ""),
+                str(meta.get("tema_label") or ""),
+                " ".join(meta.get("instalacoes") or []),
+            ]
+        )
+        if _texto_casa_termos_rag(texto_meta, termos, padroes_termos):
+            origens_meta.append(("DOCUMENTO", id_doc))
+    for id_guia, meta in metas_guias.items():
+        texto_meta = " ".join(
+            [
+                str(meta.get("titulo") or ""),
+                str(meta.get("tema_label") or ""),
+                " ".join(meta.get("instalacoes") or []),
+            ]
+        )
+        if _texto_casa_termos_rag(texto_meta, termos, padroes_termos):
+            origens_meta.append(("GUIA", id_guia))
+    lex_ids: set[int] = set()
+    if condicoes_por_termo:
+        try:
+            expressao_score = None
+            for condicao in condicoes_por_termo:
+                parte = case((condicao, 1), else_=0)
+                expressao_score = (
+                    parte if expressao_score is None else expressao_score + parte
+                )
+            condicoes_candidato = list(condicoes_por_termo)
+            if origens_meta:
+                condicao_meta = or_(
+                    *[
+                        and_(
+                            ConsultaRagTrecho.origem_tipo == tipo,
+                            ConsultaRagTrecho.origem_id == origem_id,
+                        )
+                        for tipo, origem_id in origens_meta
+                    ]
+                )
+                condicoes_candidato.append(condicao_meta)
+                expressao_score = expressao_score + case(
+                    (condicao_meta, 1), else_=0
+                )
+            linhas_lex = (
+                db.query(ConsultaRagTrecho.id_trecho)
+                .filter(condicao_origem, or_(*condicoes_candidato))
+                .order_by(
+                    expressao_score.desc(), ConsultaRagTrecho.id_trecho.asc()
+                )
+                .limit(_LIMITE_CANDIDATOS_LEXICOS_RAG)
+                .all()
+            )
+            lex_ids = {int(linha[0]) for linha in linhas_lex}
+        except Exception:  # pragma: no cover
+            lex_ids = set()
+
+    # 2) Candidatos e pontuações semânticas (cosseno dos embeddings locais).
+    cache = _carregar_cache_embeddings(db)
+    vetor_query = gerar_vetor_embedding(consulta)
+    sem_por_id: dict[int, float] = {}
+    top_semanticos: list[int] = []
+    modo = "lexical"
+    if cache is not None and any(valor != 0 for valor in vetor_query):
+        modo = "hibrido_lexical_semantico"
+        ids_cache = cache["ids"]
+        tipos_cache = cache["tipos"]
+        origens_cache = cache["origens"]
+        try:
+            if cache.get("matriz") is not None:
+                np = _obter_numpy()
+                matriz = cache["matriz"]
+                q_vetor = np.asarray(vetor_query, dtype=np.float32)
+                pontuacoes = matriz @ q_vetor
+                permitidos = np.asarray(
+                    [
+                        (
+                            tipo == "DOCUMENTO" and origem in metas_docs
+                        )
+                        or (tipo == "GUIA" and origem in metas_guias)
+                        for tipo, origem in zip(tipos_cache, origens_cache)
+                    ],
+                    dtype=bool,
+                )
+                indices = np.nonzero(permitidos)[0]
+                if indices.size:
+                    pontuacoes_validas = pontuacoes[indices]
+                    ordem_sem = indices[
+                        np.argsort(-pontuacoes_validas)
+                    ]
+                    for indice_bruto in ordem_sem[: max(limite_seguro * 6, 60)]:
+                        indice = int(indice_bruto)
+                        id_trecho = int(ids_cache[indice])
+                        valor = float(pontuacoes[indice])
+                        sem_por_id[id_trecho] = valor
+                    top_semanticos = [
+                        int(ids_cache[int(indice_bruto)])
+                        for indice_bruto in ordem_sem[: max(limite_seguro * 4, 40)]
+                        if float(pontuacoes[int(indice_bruto)])
+                        >= LIMIAR_SEMANTICO_RAG
+                    ]
+                indice_por_id = cache["indice"]
+
+                def sem_de(id_trecho: int) -> float:
+                    indice = indice_por_id.get(id_trecho)
+                    if indice is None:
+                        return 0.0
+                    return float(pontuacoes[indice])
+            else:  # pragma: no cover - fallback sem numpy
+                vetores = cache["vetores"] or []
+                pontuacoes_dict: dict[int, float] = {}
+                for id_trecho, tipo, origem, vetor in zip(
+                    ids_cache, tipos_cache, origens_cache, vetores
+                ):
+                    if (tipo == "DOCUMENTO" and origem not in metas_docs) or (
+                        tipo == "GUIA" and origem not in metas_guias
+                    ):
+                        continue
+                    pontuacoes_dict[id_trecho] = similaridade_cosseno(
+                        vetor_query, vetor
+                    )
+                ordenados = sorted(
+                    pontuacoes_dict.items(), key=lambda item: item[1], reverse=True
+                )
+                sem_por_id = dict(
+                    ordenados[: max(limite_seguro * 6, 60)]
+                )
+                top_semanticos = [
+                    id_trecho
+                    for id_trecho, valor in ordenados[
+                        : max(limite_seguro * 4, 40)
+                    ]
+                    if valor >= LIMIAR_SEMANTICO_RAG
+                ]
+
+                def sem_de(id_trecho: int) -> float:
+                    return float(sem_por_id.get(id_trecho, 0.0))
+        except Exception:  # pragma: no cover - degrada para lexical
+            modo = "lexical"
+            sem_por_id = {}
+            top_semanticos = []
+
+            def sem_de(_id_trecho: int) -> float:
+                return 0.0
+    else:
+
+        def sem_de(_id_trecho: int) -> float:
+            return 0.0
+
+    ids_candidatos = set(lex_ids) | set(top_semanticos)
+    if not ids_candidatos:
+        return schemas.RagBuscaResponse(
+            consulta=consulta,
+            total=0,
+            trechos=[],
+            modo=modo,
+            mensagem=_mensagem_sem_evidencia_rag(),
+        )
+
+    trechos = (
+        db.query(ConsultaRagTrecho)
+        .filter(ConsultaRagTrecho.id_trecho.in_(list(ids_candidatos)))
+        .all()
+    )
+
+    pontuados: list[dict[str, Any]] = []
+    for trecho in trechos:
+        if trecho.origem_tipo == "DOCUMENTO":
+            meta = metas_docs.get(int(trecho.origem_id))
+        else:
+            meta = metas_guias.get(int(trecho.origem_id))
+        if meta is None:
+            continue
+        lex_norm, _lex_bruto, casados = _pontuar_lexical_rag(
+            trecho.conteudo,
+            termos,
+            titulo=meta.get("titulo"),
+            referencia=meta.get("referencia"),
+            codigo=meta.get("codigo"),
+            consulta=consulta,
+            padroes=padroes_termos,
+        )
+        sem_bruto = max(0.0, float(sem_de(int(trecho.id_trecho))))
+        if casados == 0 and sem_bruto < LIMIAR_SEMANTICO_RAG:
+            continue
+        if casados > 0:
+            score = (
+                _PESO_LEXICAL_RAG * lex_norm
+                + _PESO_SEMANTICO_RAG
+                * min(1.0, sem_bruto * _ESCALA_SEMANTICA_RAG)
+            )
+        else:
+            score = _PESO_SOMENTE_SEMANTICO_RAG * min(
+                1.0, sem_bruto * _ESCALA_SEMANTICA_RAG
+            )
+        if float(score) < _SCORE_MINIMO_RAG:
+            continue
+        pontuados.append(
+            {
+                "trecho": trecho,
+                "meta": meta,
+                "score": float(score),
+                "score_lexical": float(lex_norm),
+                "score_semantico": float(sem_bruto),
+            }
+        )
+
+    if not pontuados:
+        return schemas.RagBuscaResponse(
+            consulta=consulta,
+            total=0,
+            trechos=[],
+            modo=modo,
+            mensagem=_mensagem_sem_evidencia_rag(),
+        )
+
+    # Ordena por relevância e limita a concentração em uma única origem.
+    pontuados.sort(
+        key=lambda item: (
+            item["score"],
+            item["score_lexical"],
+            item["score_semantico"],
+        ),
+        reverse=True,
+    )
+    total = len(pontuados)
+    max_por_origem = max(3, limite_seguro // 2)
+    selecionados: list[dict[str, Any]] = []
+    contagem_origem: Counter = Counter()
+    restantes: list[dict[str, Any]] = []
+    for item in pontuados:
+        chave = (
+            item["trecho"].origem_tipo,
+            int(item["trecho"].origem_id),
+        )
+        if (
+            contagem_origem[chave] < max_por_origem
+            and len(selecionados) < limite_seguro
+        ):
+            selecionados.append(item)
+            contagem_origem[chave] += 1
+        else:
+            restantes.append(item)
+    if len(selecionados) < limite_seguro:
+        for item in restantes:
+            if len(selecionados) >= limite_seguro:
+                break
+            selecionados.append(item)
+        selecionados.sort(
+            key=lambda item: (
+                item["score"],
+                item["score_lexical"],
+                item["score_semantico"],
+            ),
+            reverse=True,
+        )
+
+    resposta_trechos = [
+        schemas.RagTrechoResponse(
+            origem_tipo=item["trecho"].origem_tipo,
+            origem_id=int(item["trecho"].origem_id),
+            codigo=item["meta"].get("codigo"),
+            referencia=(
+                item["trecho"].referencia or item["meta"].get("referencia")
+            ),
+            titulo=item["trecho"].titulo or item["meta"].get("titulo"),
+            categoria=item["meta"].get("categoria"),
+            categoria_label=item["meta"].get("categoria_label"),
+            tema=item["meta"].get("tema"),
+            tema_label=item["meta"].get("tema_label"),
+            revisao=item["meta"].get("revisao"),
+            orgao_emissor=item["meta"].get("orgao_emissor"),
+            pagina_inicio=item["trecho"].pagina_inicio,
+            pagina_fim=item["trecho"].pagina_fim,
+            conteudo=item["trecho"].conteudo,
+            score=round(item["score"], 4),
+            score_lexical=round(item["score_lexical"], 4),
+            score_semantico=round(item["score_semantico"], 4),
+            tem_arquivo=bool(item["meta"].get("tem_arquivo")),
+            url_externa=item["meta"].get("url_externa"),
+            link_documento_oficial=item["meta"].get("link_documento_oficial"),
+            instalacoes=list(item["meta"].get("instalacoes") or []),
+        )
+        for item in selecionados
     ]
     return schemas.RagBuscaResponse(
-        consulta=q or "", total=len(candidatos), trechos=trechos
+        consulta=consulta,
+        total=total,
+        modo=modo,
+        trechos=resposta_trechos,
     )
 
 

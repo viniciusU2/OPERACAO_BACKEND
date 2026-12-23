@@ -62,6 +62,7 @@ def aplicar_migracoes(db: Session) -> list[str]:
         },
         "consulta_rag_trecho": {
             "embedding_json": "TEXT NULL",
+            "embedding_modelo": "VARCHAR(40) NULL",
             "pagina_inicio": "INT NULL",
             "pagina_fim": "INT NULL",
         },
